@@ -8,7 +8,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentStopReason } from '@deepseek-ai/dsh-subagent'
 
 /** Native agent transport selected by one approved deployment. */
-export type NativeSubagentBackend = 'antigravity' | 'codebuddy' | 'acp'
+export type NativeSubagentBackend = 'antigravity' | 'codebuddy' | 'acp' | 't3'
 
 /** Safe lifecycle observations that Navigator may forward to its task stream. */
 export type SubagentAdapterEvent =
@@ -74,7 +74,7 @@ export type SubagentPermissionDecision = 'allow-once' | 'deny'
 
 /** An allowlisted executable and the minimal host values explicitly forwarded to it. */
 export interface SubagentDeployment {
-  readonly backend: NativeSubagentBackend
+  readonly backend: Exclude<NativeSubagentBackend, 't3'>
   /** Registry name on `ctx.subagents`; defaults to the backend name. */
   readonly providerName?: string
   /** Bare PATH command or an absolute executable path; never shell-interpreted. */
@@ -87,10 +87,26 @@ export interface SubagentDeployment {
   readonly envRefs?: Readonly<Record<string, string>>
 }
 
+/** One host-approved T3 project and model reached through an authenticated loopback listener. */
+export interface T3SubagentDeployment {
+  readonly backend: 't3'
+  readonly providerName?: string
+  readonly endpoint: string
+  /** Name of the variable containing an already-authorized native T3 MCP credential. */
+  readonly tokenEnv: string
+  /** Canonical root of the T3 project and the delegating Navigator session. */
+  readonly cwd: string
+  readonly projectId: string
+  readonly instanceId: string
+  readonly model: string
+  /** Private host directory containing dispatch reservations and T3 thread/run IDs. */
+  readonly receiptDir: string
+}
+
 /** Registration configuration for native out-of-process providers. */
 export interface SubagentAdapterConfig {
   /** Admin-approved native executable deployments. */
-  readonly deployments: readonly SubagentDeployment[]
+  readonly deployments: readonly (SubagentDeployment | T3SubagentDeployment)[]
   /** Startup and single-turn time limit in milliseconds. */
   readonly timeoutMs?: number
   /** EOF grace before the subprocess seam escalates termination. */

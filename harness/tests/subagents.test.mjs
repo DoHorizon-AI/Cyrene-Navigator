@@ -6,12 +6,15 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { performance } from 'node:perf_hooks';
+import { createServer } from 'node:http';
+import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm';
+import { createExecutorApp } from '../dist/serve.js';
 import { Context } from '@deepseek-ai/cordis';
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local';
 import { registerSubagents } from '../dist/subagents/index.js';
@@ -934,3 +937,233 @@ test('Antigravity timeout produces an explicit cannot-execute receipt and reaps 
   const start = (await readLog(host.logPath)).find(entry => entry.kind === 'start');
   await waitForProcessExit(start.pid);
 });
+
+async function t3Fixture(t, mode = 'success') {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'navigator-t3-fixture-')));
+  const credential = 'fixture-t3-secret';
+  const workspace = join(directory, 'project');
+  await mkdir(workspace);
+  const route = {
+    backend: 't3', providerName: 't3_codex', tokenEnv: 'CYRENE_T3_FIXTURE_TOKEN',
+    cwd: workspace, projectId: 'fixture-project', instanceId: 'codex', model: 'fixture-model',
+    receiptDir: join(directory, 'receipts'),
+  };
+  const previous = priorEnvironment(route.tokenEnv);
+  process.env[route.tokenEnv] = credential;
+  const calls = [];
+  const events = [];
+  const thread = { threadId: 'mcp:fixture-thread', runId: 'run:thread:mcp%3Afixture-thread:ordinal:1' };
+  let interrupted = false;
+  let waits = 0;
+  const server = createServer(async (request, response) => {
+    if (request.method === 'DELETE') {
+      response.writeHead(204).end();
+      return;
+    }
+    if (request.headers.authorization !== 'Bearer ' + credential || mode === 'unauthorized') {
+      response.writeHead(401).end('fixture token should never reach a diagnostic');
+      return;
+    }
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const rpc = JSON.parse(body);
+    const reply = (result, sse = false) => {
+      const json = JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result });
+      if (sse) response.writeHead(200, { 'content-type': 'text/event-stream' }).end(': fixture\r\n\r\nevent: message\r\ndata: ' + json + '\r\n\r\n');
+      else response.writeHead(200, { 'content-type': 'application/json' }).end(json);
+    };
+    if (rpc.method === 'initialize') {
+      reply({ protocolVersion: '2025-06-18', serverInfo: { name: 't3-code', version: '0.1.13' }, capabilities: {} });
+      return;
+    }
+    if (rpc.method === 'notifications/initialized') {
+      response.writeHead(202).end();
+      return;
+    }
+    const { name, arguments: args } = rpc.params;
+    calls.push({ name, args, limit: request.headers['t3-mode-limit'] });
+    const result = (value, sse) => reply({ structuredContent: value }, sse);
+    const waiting = mode === 'approval' && !interrupted;
+    switch (name) {
+      case 't3_project_list':
+        result({ projects: [{ id: route.projectId, workspaceRoot: mode === 'wrong-root' ? tmpdir() : route.cwd }], nextCursor: null });
+        break;
+      case 't3_thread_launch':
+        if (mode === 'lost-launch') {
+          request.socket.destroy();
+          return;
+        }
+        result({ ...thread, projectId: route.projectId, modelSelection: { instanceId: route.instanceId, model: route.model } });
+        break;
+      case 't3_thread_wait':
+        if (mode === 'lost-read' && waits++ === 0) {
+          request.socket.destroy();
+          return;
+        }
+        result({ ...thread, status: interrupted ? 'interrupted' : waiting ? 'waiting' : mode === 'failed' ? 'failed' : 'completed' }, true);
+        break;
+      case 't3_thread_read':
+        result({
+          thread: { threadId: thread.threadId, projectId: route.projectId, model: route.model,
+            providerInstanceId: route.instanceId, runtimeMode: 'approval-required', interactionMode: 'default',
+            worktreePath: null, pendingRequestCount: waiting ? 1 : 0 },
+          items: [
+            { sourceThreadId: thread.threadId, runId: 'different-run', type: 'assistant_message', position: 3, text: 'Unrelated later answer.' },
+            { sourceThreadId: thread.threadId, runId: thread.runId, type: 'assistant_message', position: 2, text: 'T3 fixture reply.' },
+          ],
+          earlierPosition: null,
+        });
+        break;
+      case 't3_thread_interrupt':
+        interrupted = true;
+        result({ ...thread, status: 'interrupt_requested' });
+        break;
+      default:
+        reply({ isError: true, content: [{ type: 'text', text: credential }] });
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  route.endpoint = 'http://127.0.0.1:' + server.address().port + '/mcp';
+  const disposers = [];
+  const register = () => {
+    let provider;
+    disposers.push(registerSubagents({ subagents: { registerProvider(value) {
+      assert.equal(value.name, 't3_codex');
+      provider = value;
+      return () => {};
+    } } }, { deployments: [route], timeoutMs: 5_000, onEvent: event => events.push(event) }));
+    return provider;
+  };
+  t.after(async () => {
+    for (const dispose of disposers.reverse()) await dispose();
+    await new Promise(resolve => server.close(resolve));
+    restoreEnvironment(route.tokenEnv, previous);
+    await rm(directory, { recursive: true, force: true });
+  });
+  return { route, calls, events, register };
+}
+
+const T3_FIXTURE_PROMPT = 'Read only.\n$literal && echo fixture';
+
+class T3RoutingModel extends LlmAdapter {
+  async *stream(options) {
+    const toolResult = options.messages.findLast(message => message.role === 'tool');
+    if (toolResult === undefined) {
+      const id = ToolCallId('fixture-t3-call');
+      const args = JSON.stringify({ description: 'Read only fixture task', prompt: T3_FIXTURE_PROMPT });
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+      yield { type: 'tool-call-delta', index: 0, id, name: 'subagent_t3_codex', argumentsDelta: args };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'subagent_t3_codex', arguments: args } };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
+    const text = JSON.stringify(toolResult);
+    yield { type: 'block-start', index: 0, blockType: 'text' };
+    yield { type: 'text-delta', index: 0, text };
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  }
+}
+
+test('T3 reaches the configured provider through Navigator main-agent tool dispatch and persists the result', async t => {
+  const { route, calls } = await t3Fixture(t);
+  const configPath = join(route.cwd, 'deployment.json');
+  await writeFile(configPath, JSON.stringify({ deployments: [route], timeoutMs: 5_000 }), { mode: 0o600 });
+  const previous = priorEnvironment('CYRENE_SUBAGENT_CONFIG');
+  process.env.CYRENE_SUBAGENT_CONFIG = configPath;
+  let app;
+  try {
+    app = await createExecutorApp({
+      testMode: true, authTokenEnv: 'CYRENE_T3_FIXTURE_EXECUTOR_TOKEN', watchPlugins: false,
+      pluginsDir: join(route.cwd, 'plugins'), enableWorkflows: false,
+      customLlmAdapter: { provider: 't3-test-parent', adapter: new T3RoutingModel() }, model: 'mock-v1',
+    });
+    const outcome = await app.executor.executeTask({ prompt: 'Delegate the T3 fixture task.', cwd: route.cwd });
+    assert.equal(outcome.status, 'completed', outcome.error);
+    assert.match(outcome.output, /T3 fixture reply/u);
+    assert.doesNotMatch(outcome.output, /Unrelated later answer/u);
+    const [launch] = calls.filter(call => call.name === 't3_thread_launch');
+    assert.deepEqual(launch.args.modelSelection, { instanceId: 'codex', model: 'fixture-model' });
+    assert.deepEqual(launch.args.workspaceStrategy, { type: 'root' });
+    assert.equal(launch.args.projectId, route.projectId);
+    assert.equal(launch.args.runtimeMode, 'approval-required');
+    assert.equal(launch.args.message, T3_FIXTURE_PROMPT);
+    assert.doesNotMatch(launch.args.title, /Read only/u);
+    assert.match(launch.args.clientRequestId, /^navigator-[0-9a-f]{64}$/u);
+    assert.ok(calls.every(call => call.limit === 'approval-required/default'));
+    const stored = await app.executor.config.workState.getEvents(outcome.taskId, 0);
+    assert.ok(stored.events.some(row => row.event.type === 'subagent-progress'
+      && row.event.provider === 't3_codex' && row.event.message === 'mcp:fixture-thread'));
+  } finally {
+    if (app) {
+      await app.executor.dispose();
+      await app.pluginManager?.dispose();
+      await app.ctx.fiber.dispose();
+    }
+    restoreEnvironment('CYRENE_SUBAGENT_CONFIG', previous);
+  }
+});
+
+test('T3 leaves requests for native approval and interrupts only the dispatched run on cancellation', async t => {
+  const { route, calls, events, register } = await t3Fixture(t, 'approval');
+  const provider = register();
+  const controller = new AbortController();
+  const run = await provider.start(startRequest('t3-approval-parent', route.cwd, controller.signal));
+  for (let count = 0; count < 100 && !events.some(event => event.phase === 'awaiting-t3-input'); count++) await delay(10);
+  assert.ok(events.some(event => event.phase === 'awaiting-t3-input' && event.conversationId === 'mcp:fixture-thread'));
+  assert.ok(calls.every(call => !/approve|answer/u.test(call.name)));
+  controller.abort();
+  const result = await run.result;
+  assert.equal(result.stopReason, 'aborted');
+  assert.match(result.diagnostic, /no longer active/u);
+  const [interrupt] = calls.filter(call => call.name === 't3_thread_interrupt');
+  assert.equal(interrupt.args.threadId, 'mcp:fixture-thread');
+  assert.equal(interrupt.args.runId, 'run:thread:mcp%3Afixture-thread:ordinal:1');
+  await run.dispose();
+});
+
+test('T3 recovers a read disconnect and reuses the original thread after re-registration', async t => {
+  const { route, calls, register } = await t3Fixture(t, 'lost-read');
+  for (let count = 0; count < 2; count++) {
+    const run = await register().start(startRequest('t3-replay-parent', route.cwd, new AbortController().signal));
+    assert.deepEqual(await run.result, { stopReason: 'completed', output: [{ type: 'text', text: 'T3 fixture reply.' }] });
+    await run.dispose();
+  }
+  assert.equal(calls.filter(call => call.name === 't3_thread_launch').length, 1);
+  assert.ok(calls.filter(call => call.name === 't3_thread_wait').length >= 3);
+});
+
+test('T3 holds a lost launch receipt and does not dispatch again with the same prompt', async t => {
+  const { route, calls, register } = await t3Fixture(t, 'lost-launch');
+  const request = startRequest('t3-uncertain-parent', route.cwd, new AbortController().signal);
+  const provider = register();
+  const pending = await Promise.all([provider.start(request), provider.start(request)]);
+  for (const run of [...pending, await register().start(request)]) {
+    const result = await run.result;
+    assert.equal(result.stopReason, 'error');
+    assert.match(result.diagnostic, /Find the thread titled "Navigator [0-9a-f]{24}"/u);
+    assert.doesNotMatch(result.diagnostic, /fixture-t3-secret|Run the fixture task/u);
+    await run.dispose();
+  }
+  assert.equal(calls.filter(call => call.name === 't3_thread_launch').length, 1);
+});
+
+for (const [mode, expected, launches] of [
+  ['unauthorized', /refused the native MCP credential/u, 0],
+  ['wrong-root', /does not match the approved workspace/u, 0],
+  ['failed', /T3 run failed \(mcp:fixture-thread\)/u, 1],
+]) {
+  test('T3 fails closed for ' + mode, async t => {
+    const { route, calls, register } = await t3Fixture(t, mode);
+    const run = await register().start(startRequest('t3-error-parent', route.cwd, new AbortController().signal));
+    const result = await run.result;
+    assert.equal(result.stopReason, 'error');
+    assert.match(result.diagnostic, expected);
+    assert.doesNotMatch(result.diagnostic, /fixture-t3-secret/u);
+    assert.equal(calls.filter(call => call.name === 't3_thread_launch').length, launches);
+    await run.dispose();
+  });
+}
