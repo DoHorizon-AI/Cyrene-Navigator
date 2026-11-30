@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-subagent/src/projection.ts'
 import { AntigravitySubagentProvider } from './antigravity.js'
 import { CodeBuddySubagentProvider } from './codebuddy.js'
 import { AcpSubagentProvider } from './acp.js'
+import { registerT3DiscoveryTool, T3SubagentProvider, validateT3Deployment } from './t3.js'
 import {
   resolveTiming,
   validateDeployment,
@@ -26,15 +27,16 @@ export type {
   SubagentDeployment,
   SubagentPermissionDecision,
   SubagentPermissionRequest,
+  T3SubagentDeployment,
 } from './types.js'
 
 /**
  * Register native CLI providers on the pinned `ctx.subagents` service.
  *
  * Each deployment is explicit configuration owned by the Navigator host:
- * command and argv remain separate, environment values are selected by name,
- * and the cwd is fixed or inherited from the delegating DSH session. The
- * returned async disposer unregisters providers and waits for their children.
+ * CLI command and argv remain separate, with explicit environment references.
+ * T3 uses a fixed project and model on its local MCP listener. The returned
+ * async disposer unregisters providers and waits for active run disposal.
  *
  * @param ctx - DSH context carrying the existing subagent and subprocess services.
  * @param config - approved deployments and optional event/permission bridges.
@@ -48,30 +50,36 @@ export function registerSubagents(ctx: Context, config: SubagentAdapterConfig): 
   const activeRuns = new Set<SubagentRun>()
   const unregister: Array<() => void> = []
   const names = new Set<string>()
-  const deployments: ValidatedDeployment[] = []
+  const deployments: (ValidatedDeployment | ReturnType<typeof validateT3Deployment>)[] = []
 
   for (const deployment of config.deployments) {
-    if (deployment.backend !== 'antigravity' && deployment.backend !== 'codebuddy' && deployment.backend !== 'acp') {
-      throw new Error('navigator-subagents: deployment backend must be antigravity, codebuddy or acp')
+    if (deployment.backend !== 'antigravity' && deployment.backend !== 'codebuddy'
+      && deployment.backend !== 'acp' && deployment.backend !== 't3') {
+      throw new Error('navigator-subagents: deployment backend must be antigravity, codebuddy, acp or t3')
     }
-    const validated = validateDeployment(deployment, names)
+    const validated = deployment.backend === 't3' ? validateT3Deployment(deployment, names)
+      : validateDeployment(deployment, names)
     deployments.push(validated)
     names.add(validated.providerName)
   }
 
   try {
     for (const deployment of deployments) {
-      const provider = deployment.backend === 'antigravity'
-        ? new AntigravitySubagentProvider(
-          ctx, deployment, config, timing.timeoutMs, timing.disposeGraceMs, activeRuns,
-        )
-        : deployment.backend === 'acp'
-        ? new AcpSubagentProvider(
-          ctx, deployment, config, timing.timeoutMs, timing.disposeGraceMs, activeRuns,
-        )
-        : new CodeBuddySubagentProvider(
-          ctx, deployment, config, timing.timeoutMs, timing.disposeGraceMs, activeRuns,
-        )
+      if (deployment.backend === 't3') {
+        if (deployment.discoveryOnly) {
+          unregister.push(registerT3DiscoveryTool(ctx, deployment))
+        } else {
+          const provider = new T3SubagentProvider(deployment, config, timing.timeoutMs, activeRuns)
+          unregister.push(ctx.subagents.registerProvider(provider))
+        }
+        continue
+      }
+      const Provider = {
+        antigravity: AntigravitySubagentProvider,
+        acp: AcpSubagentProvider,
+        codebuddy: CodeBuddySubagentProvider,
+      }[deployment.backend]
+      const provider = new Provider(ctx, deployment, config, timing.timeoutMs, timing.disposeGraceMs, activeRuns)
       unregister.push(ctx.subagents.registerProvider(provider))
     }
   } catch (error: unknown) {

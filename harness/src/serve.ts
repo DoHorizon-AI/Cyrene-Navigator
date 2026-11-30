@@ -1655,13 +1655,42 @@ function parseHostSubagentConfig(value: unknown): SubagentAdapterConfig {
   const root = asObject(value, 'subagent config');
   assertKeys(root, ['deployments', 'timeoutMs', 'disposeGraceMs'], 'subagent config');
   if (!Array.isArray(root.deployments)) throw new TypeError('subagent config deployments must be an array');
-  const deployments = root.deployments.map((entry, index) => {
+  const deployments = root.deployments.map((entry, index): SubagentAdapterConfig['deployments'][number] => {
     const row = asObject(entry, `subagent deployment ${index}`);
+    if (row.backend === 't3') {
+      const label = 'subagent deployment ' + index;
+      const fields = ['endpoint', 'tokenEnv', 'cwd', 'projectId', 'instanceId', 'model', 'receiptDir'] as const;
+      const flags = ['discoveryOnly', 'allowV012Dispatch'] as const;
+      assertKeys(row, ['backend', 'providerName', ...flags, ...fields], label);
+      for (const flag of flags) {
+        if (row[flag] !== undefined && typeof row[flag] !== 'boolean') {
+          throw new TypeError(label + ' ' + flag + ' must be a boolean');
+        }
+      }
+      if (row.providerName !== undefined && typeof row.providerName !== 'string') {
+        throw new TypeError(label + ' providerName must be text');
+      }
+      const route = {} as Record<(typeof fields)[number], string>;
+      for (const field of fields) {
+        const fieldValue = row[field];
+        if (typeof fieldValue !== 'string' || fieldValue.length === 0) {
+          throw new TypeError(label + ' requires ' + field);
+        }
+        route[field] = fieldValue;
+      }
+      return {
+        backend: 't3',
+        ...(row.providerName === undefined ? {} : { providerName: row.providerName }),
+        discoveryOnly: row.discoveryOnly === true,
+        allowV012Dispatch: row.allowV012Dispatch === true,
+        ...route,
+      };
+    }
     assertKeys(row, ['backend', 'providerName', 'command', 'argv', 'cwd', 'envRefs'], `subagent deployment ${index}`);
     if (row.backend !== 'antigravity' && row.backend !== 'codebuddy' && row.backend !== 'acp') {
       throw new TypeError(`subagent deployment ${index} has an unsupported backend`);
     }
-    const backend = row.backend as SubagentAdapterConfig['deployments'][number]['backend'];
+    const backend = row.backend;
     if (typeof row.command !== 'string' || row.command.trim().length === 0) {
       throw new TypeError(`subagent deployment ${index} requires a command`);
     }
@@ -1752,6 +1781,7 @@ async function registerNativeSubagents(
   const toolPlugin = await import('@deepseek-ai/dsh-tool-subagent');
   const names = new Set<string>();
   for (const deployment of config.deployments) {
+    if (deployment.backend === 't3' && deployment.discoveryOnly === true) continue;
     const providerName = deployment.providerName ?? deployment.backend;
     const toolName = `subagent_${providerName.replace(/[^A-Za-z0-9_]/gu, '_')}`;
     if (names.has(toolName)) throw new TypeError('subagent provider names collide after tool-name normalization');
