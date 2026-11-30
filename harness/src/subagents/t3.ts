@@ -5,8 +5,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ResolvedSubagentStartRequest, SubagentResult, SubagentRun } from '@deepseek-ai/dsh-subagent'
 import { NO_START_CAPABILITIES } from '@deepseek-ai/dsh-subagent'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRunId, emitEvent, NativeSubagentFailure, promptText, trackRun } from './common.js'
-import { T3Client, T3TransportError, type T3Tool } from './t3-client.js'
+import { T3Client, T3TransportError, type T3Tool, type T3Version } from './t3-client.js'
 import type { SubagentAdapterConfig, T3SubagentDeployment } from './types.js'
 import { isJsonObject, MAX_NATIVE_OUTPUT_BYTES } from './wire.js'
 
@@ -29,6 +30,16 @@ export function validateT3Deployment(input: T3SubagentDeployment, names: Readonl
     || !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d{1,5}\/mcp$/u.test(input.endpoint)) {
     throw new Error('navigator-subagent-t3: endpoint must be a literal loopback HTTP /mcp URL with a port')
   }
+  for (const flag of ['discoveryOnly', 'allowV012Dispatch'] as const) {
+    if (input[flag] !== undefined && typeof input[flag] !== 'boolean') {
+      throw new Error('navigator-subagent-t3: ' + flag + ' must be a boolean')
+    }
+  }
+  const discoveryOnly = input.discoveryOnly === true
+  const allowV012Dispatch = input.allowV012Dispatch === true
+  if (discoveryOnly && allowV012Dispatch) {
+    throw new Error('navigator-subagent-t3: discoveryOnly and allowV012Dispatch are mutually exclusive')
+  }
   const url = new URL(input.endpoint)
   if (url.port === '' || url.port === '0') throw new Error('navigator-subagent-t3: configure a dedicated loopback port')
   const endpoint = url.href
@@ -46,13 +57,88 @@ export function validateT3Deployment(input: T3SubagentDeployment, names: Readonl
       throw new Error('navigator-subagent-t3: invalid fixed ' + field)
     }
   }
+  // The DSH tool name has a 64-character maximum and T3 search at most 200 characters.
+  if (discoveryOnly && providerName.length > 48) {
+    throw new Error('navigator-subagent-t3: discovery providerName is too long')
+  }
+  if ((discoveryOnly || allowV012Dispatch) && input.model.length > 200) {
+    throw new Error('navigator-subagent-t3: model is too long for capability search')
+  }
   const cwd = resolve(input.cwd)
   const receiptDir = resolve(input.receiptDir)
   const fromWorkspace = relative(cwd, receiptDir)
   if (fromWorkspace === '' || (!isAbsolute(fromWorkspace) && fromWorkspace !== '..' && !fromWorkspace.startsWith('..' + sep))) {
     throw new Error('navigator-subagent-t3: receiptDir must be outside the approved workspace')
   }
-  return { ...input, providerName, endpoint, cwd, receiptDir }
+  return { ...input, providerName, endpoint, cwd, receiptDir, discoveryOnly, allowV012Dispatch }
+}
+
+/** Verify the host-owned route before exposing any live T3 capabilities. */
+export function registerT3DiscoveryTool(ctx: Context, route: T3Route): () => void {
+  const name = 't3_capabilities_' + route.providerName.replace(/[^A-Za-z0-9_]/gu, '_')
+  if (ctx.tools.get(name) !== undefined) {
+    throw new Error('navigator-subagent-t3: discovery tool names collide after normalization')
+  }
+  return ctx.tools.register(defineTool({
+    name,
+    description: 'Check the configured T3 provider and model in the live read-only catalog. Does not start a thread or verify dispatch access.',
+    parameters: {},
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
+    },
+    async execute(_args, execution) {
+      execution.signal.throwIfAborted()
+      await requireWorkspace(route, execution.agent?.session.header.cwd)
+      const client = new T3Client(route.endpoint, nativeCredential(route), 'discovery')
+      const signal = AbortSignal.any([execution.signal, AbortSignal.timeout(RPC_TIMEOUT)])
+      try {
+        const serverVersion = await client.connect(signal)
+        if (!await hasApprovedProject(route, (tool, args) => client.call(tool, args, signal))) {
+          throw failure('The configured T3 project does not match the approved workspace.')
+        }
+        await requireWorkspace(route, execution.agent?.session.header.cwd)
+        const result = await client.call('orchestrator_capabilities', { search: route.model }, signal)
+        const model = configuredCapability(result, route)
+        return { serverVersion, providers: model === undefined ? [] : [{
+          providerInstanceId: route.instanceId, models: model.found ? [route.model] : [],
+        }] }
+      } catch (error) {
+        if (!(error instanceof T3TransportError)) throw error
+        throw failure(error.kind === 'auth' ? 'T3 refused the native MCP credential.'
+          : 'T3 could not verify the live provider and model capabilities.')
+      } finally {
+        await client.close()
+      }
+    },
+  }))
+}
+
+function configuredCapability(result: Record<string, unknown>, route: T3Route) {
+  if (!Array.isArray(result.providers)) throw new T3TransportError('protocol')
+  const provider: unknown = result.providers.find(item =>
+    isJsonObject(item) && item.providerInstanceId === route.instanceId)
+  if (!isJsonObject(provider)) return undefined
+  if (!Array.isArray(provider.models)) throw new T3TransportError('protocol')
+  return {
+    found: provider.models.some(model => isJsonObject(model) && model.id === route.model),
+    runtimeModes: provider.runtimeModes,
+  }
+}
+
+async function requireWorkspace(route: T3Route, parentCwd: string | undefined): Promise<void> {
+  const cwd = parentCwd === undefined ? undefined : await realpath(parentCwd).catch(() => undefined)
+  if (cwd !== route.cwd || await realpath(route.cwd).catch(() => undefined) !== route.cwd) {
+    throw failure('T3 is available only from its configured project root.')
+  }
+}
+
+function nativeCredential(route: T3Route): string {
+  const token = process.env[route.tokenEnv]
+  if (token === undefined || !/^[A-Za-z0-9._~+/=-]{1,8192}$/u.test(token)) {
+    throw failure('T3 requires a native MCP credential in its configured environment variable.')
+  }
+  return token
 }
 
 /** One Navigator route maps to one existing T3 project root and one explicit T3 model. */
@@ -77,15 +163,9 @@ export class T3SubagentProvider {
       throw failure('T3 requires a non-empty text prompt of at most 120000 characters.')
     }
     const route = this.route
-    const parentCwd = request.parent.session.header.cwd
-    const cwd = parentCwd === undefined ? undefined : await realpath(parentCwd).catch(() => undefined)
-    if (cwd !== route.cwd || await realpath(route.cwd).catch(() => undefined) !== route.cwd) {
-      throw failure('T3 is available only from its configured project root.')
-    }
-    const token = process.env[route.tokenEnv]
-    if (token === undefined || !/^[A-Za-z0-9._~+/=-]{1,8192}$/u.test(token)) {
-      throw failure('T3 requires a native MCP credential in its configured environment variable.')
-    }
+    if (route.discoveryOnly) throw failure('A T3 discovery-only route cannot dispatch.')
+    await requireWorkspace(route, request.parent.session.header.cwd)
+    const token = nativeCredential(route)
 
     const parentSessionId = request.parent.session.id
     const runId = createRunId()
@@ -100,7 +180,14 @@ export class T3SubagentProvider {
     const stopped = new AbortController()
     const timedOut = AbortSignal.timeout(this.timeoutMs)
     const signal = AbortSignal.any([request.signal, stopped.signal, timedOut])
-    let client = new T3Client(route.endpoint, token)
+    const newClient = () => new T3Client(route.endpoint, token, route.allowV012Dispatch ? 'v012-dispatch' : 'dispatch')
+    let client = newClient()
+    let serverVersion: T3Version | undefined
+    const connect = async (peer: T3Client, deadline: AbortSignal): Promise<void> => {
+      const version = await peer.connect(deadline)
+      if (serverVersion !== undefined && version !== serverVersion) throw new T3TransportError('protocol')
+      serverVersion = version
+    }
     let remote: ThreadRun | undefined
     let submitted = false
     let reserved = false
@@ -119,9 +206,9 @@ export class T3SubagentProvider {
         try {
           if (attempt > 0) {
             await client.close()
-            client = new T3Client(route.endpoint, token)
+            client = newClient()
             await delay(250 * attempt, undefined, { signal })
-            await client.connect(deadline())
+            await connect(client, deadline())
           }
           return await client.call(tool, args, deadline())
         } catch (error) {
@@ -134,10 +221,10 @@ export class T3SubagentProvider {
     const interrupt = async (): Promise<string> => {
       if (remote === undefined) return 'T3 launch outcome is uncertain. Find the thread titled "' + title + '" in T3.'
       if (!reserved) return 'The existing T3 run can be stopped in T3 (' + remote.threadId + ').'
-      const cleanup = new T3Client(route.endpoint, token)
+      const cleanup = newClient()
       const deadline = AbortSignal.timeout(5_000)
       try {
-        await cleanup.connect(deadline)
+        await connect(cleanup, deadline)
         const result = await cleanup.call('t3_thread_interrupt', {
           ...remote, clientRequestId: 'navigator-stop-' + key,
         }, deadline)
@@ -166,7 +253,7 @@ export class T3SubagentProvider {
 
     const result = (async (): Promise<SubagentResult> => {
       try {
-        await client.connect(AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT)]))
+        await connect(client, AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT)]))
         if (!await hasApprovedProject(route, read) || await realpath(route.cwd).catch(() => undefined) !== route.cwd) {
           throw failure('The configured T3 project does not match the approved workspace.')
         }
@@ -174,6 +261,17 @@ export class T3SubagentProvider {
         signal.throwIfAborted()
         reserved = await reserve(receipt)
         if (reserved) {
+          if (serverVersion === '0.1.12') {
+            const result = await client.call('orchestrator_capabilities', { search: route.model },
+              AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT)]))
+            const model = configuredCapability(result, route)
+            if (model?.found !== true) throw failure('T3 does not advertise the configured provider and model.')
+            if (model.runtimeModes !== undefined
+              && (!Array.isArray(model.runtimeModes) || !model.runtimeModes.includes('approval-required'))) {
+              throw failure('The configured T3 provider does not advertise Supervised mode.')
+            }
+            await requireWorkspace(route, request.parent.session.header.cwd)
+          }
           signal.throwIfAborted()
           submitted = true
           // Let a launch already on the wire finish under its own deadline. A returned
@@ -183,11 +281,12 @@ export class T3SubagentProvider {
             workspaceStrategy: { type: 'root' }, runtimeMode: 'approval-required', interactionMode: 'default',
             modelSelection: { instanceId: route.instanceId, model: route.model },
           }, AbortSignal.timeout(RPC_TIMEOUT))
-          remote = threadRun(launch)
+          const launched = threadRun(launch)
           if (launch.projectId !== route.projectId || !isJsonObject(launch.modelSelection)
             || launch.modelSelection.instanceId !== route.instanceId || launch.modelSelection.model !== route.model) {
             throw failure('T3 returned a different project or model for the dispatched run.')
           }
+          remote = launched
           const pending = receipt + '.' + runId
           await writeFile(pending, JSON.stringify(remote), { flag: 'wx', mode: 0o600, flush: true })
           await rename(pending, receipt)
@@ -205,20 +304,31 @@ export class T3SubagentProvider {
           const phase = String(status.status)
           if (status.threadId !== remote.threadId || status.runId !== remote.runId
             || (!ACTIVE.has(phase) && !TERMINAL.has(phase))) throw new T3TransportError('protocol')
+          const v012 = serverVersion === '0.1.12'
+          const failureActivity = v012 && phase === 'failed'
+          const terminal = TERMINAL.has(phase)
+          if (v012 && terminal && status.timedOut !== false) throw new T3TransportError('protocol')
+          const resultText = phase === 'completed' || failureActivity
           const detail = await read('t3_thread_read', {
-            threadId: remote.threadId, view: 'messages', limit: phase === 'completed' ? 25 : 1, maxCharsPerItem: phase === 'completed' ? 2_000 : 1,
+            threadId: remote.threadId, view: failureActivity ? 'activity' : 'messages',
+            limit: resultText ? 25 : 1, maxCharsPerItem: resultText ? 2_000 : 1,
+            ...(v012 && terminal ? { runLimit: 50 } : {}),
           })
           validateThread(detail, remote, route)
           const state = detail.thread as Record<string, unknown>
-          if (TERMINAL.has(phase)) {
+          if (terminal) {
+            if (v012) validateV012TerminalRun(detail, remote, route, phase)
             if (phase === 'completed') {
-              const answer = await readAnswer(detail, remote, route, read)
+              const answer = await readRunText(detail, remote, route, read, 'assistant_message')
               return { output: answer === '' ? [] : [{ type: 'text', text: answer }], stopReason: 'completed' }
             }
+            const failureText = failureActivity ? await readRunText(detail, remote, route, read, 'error') : ''
+            const quota = /\b(?:third-party quota reached|insufficient_quota|(?:provider )?quota (?:exhausted|exceeded))\b/iu.test(failureText)
             return { output: [], stopReason: ['cancelled', 'interrupted'].includes(phase) ? 'aborted' : 'error',
-              diagnostic: 'T3 run ' + phase + ' (' + remote.threadId + ').' }
+              diagnostic: (quota ? 'T3 reports provider quota exhausted' : 'T3 run ' + phase) + ' (' + remote.threadId + ').' }
           }
-          const waiting = phase === 'waiting' || (typeof state.pendingRequestCount === 'number' && state.pendingRequestCount > 0)
+          const waiting = phase === 'waiting' || ((!v012 || state.activeRunId === remote.runId)
+            && typeof state.pendingRequestCount === 'number' && state.pendingRequestCount > 0)
           if (waiting !== wasWaiting) event(waiting ? 'awaiting-t3-input' : 'running', remote.threadId)
           wasWaiting = waiting
           await delay(250, undefined, { signal })
@@ -233,8 +343,12 @@ export class T3SubagentProvider {
           return { output: [], stopReason, diagnostic }
         }
         const diagnostic = error instanceof NativeSubagentFailure ? error.diagnostic
-          : error instanceof T3TransportError && error.kind === 'auth' ? 'T3 refused the native MCP credential.'
-          : error instanceof T3TransportError && error.kind === 'protocol' ? 'T3 did not return the expected v0.1.13 MCP response.'
+          : error instanceof T3TransportError && error.kind === 'auth' ? 'T3 refused the native MCP credential (expired or invalid).'
+          : error instanceof T3TransportError && error.kind === 'permission' ? 'T3 refused this operation. Dispatch requires an approved Supervised MCP connection.'
+          : error instanceof T3TransportError && error.kind === 'rate-limit' ? 'The T3 MCP endpoint rate-limited the request (HTTP 429).'
+          : error instanceof T3TransportError && error.kind === 'protocol' ? (route.allowV012Dispatch
+            ? 'T3 did not return the expected v0.1.12 or v0.1.13 MCP response.'
+            : 'T3 did not return the expected v0.1.13 MCP response.')
           : 'T3 could not complete the MCP operation.'
         const recovery = remote !== undefined ? ' Check T3 thread ' + remote.threadId + '.'
           : submitted ? ' Dispatch is held. Find the thread titled "' + title + '" in T3.' : ''
@@ -281,7 +395,7 @@ function validateThread(detail: Record<string, unknown>, remote: ThreadRun, rout
 
 async function hasApprovedProject(
   route: T3Route,
-  read: (tool: T3Tool, args: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  read: (tool: 't3_project_list', args: Record<string, unknown>) => Promise<Record<string, unknown>>,
 ): Promise<boolean> {
   let cursor = 0
   for (let page = 0; page < 20; page += 1) {
@@ -295,17 +409,31 @@ async function hasApprovedProject(
   return false
 }
 
-async function readAnswer(
+function validateV012TerminalRun(
+  detail: Record<string, unknown>, remote: ThreadRun, route: T3Route, phase: string,
+): void {
+  if (!Array.isArray(detail.recentRuns)) throw new T3TransportError('protocol')
+  const run: unknown = detail.recentRuns.find(item => isJsonObject(item) && item.runId === remote.runId)
+  if (!isJsonObject(run) || run.status !== phase) throw new T3TransportError('protocol')
+  if (run.providerInstanceId !== route.instanceId || run.model !== route.model
+    || (run.executedModel != null && run.executedModel !== route.model)) {
+    throw failure('T3 terminal run does not match the configured provider and model.')
+  }
+}
+
+async function readRunText(
   first: Record<string, unknown>,
   remote: ThreadRun,
   route: T3Route,
   read: (tool: T3Tool, args: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  itemType: 'assistant_message' | 'error',
 ): Promise<string> {
+  const view = itemType === 'error' ? 'activity' : 'messages'
   let page = first
   for (let index = 0; index < MAX_RESULT_PAGES; index += 1) {
     if (!Array.isArray(page.items)) throw new T3TransportError('protocol')
     const matching = page.items.filter(item => isJsonObject(item) && item.sourceThreadId === remote.threadId
-      && item.runId === remote.runId && item.type === 'assistant_message'
+      && item.runId === remote.runId && item.type === itemType
       && typeof item.text === 'string' && item.text.length > 0 && Number.isSafeInteger(item.position))
     const found: unknown = matching.sort((a, b) => Number(b.position) - Number(a.position))[0]
     if (isJsonObject(found)) {
@@ -317,6 +445,7 @@ async function readAnswer(
         if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 1) break
         const chunk = await read('t3_thread_read', {
           threadId: remote.threadId, itemId: found.itemId, textOffset: offset, maxCharsPerItem: 20_000,
+          ...(itemType === 'error' ? { view } : {}),
         })
         validateThread(chunk, remote, route)
         const item: unknown = Array.isArray(chunk.items) ? chunk.items[0] : undefined
@@ -333,7 +462,7 @@ async function readAnswer(
     if (page.earlierPosition === null) return ''
     if (typeof page.earlierPosition !== 'number' || !Number.isSafeInteger(page.earlierPosition)) break
     page = await read('t3_thread_read', {
-      threadId: remote.threadId, view: 'messages', limit: 25, maxCharsPerItem: 2_000, beforePosition: page.earlierPosition,
+      threadId: remote.threadId, view, limit: 25, maxCharsPerItem: 2_000, beforePosition: page.earlierPosition,
     })
     validateThread(page, remote, route)
   }

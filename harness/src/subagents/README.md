@@ -44,6 +44,75 @@ see `../../../docs/subagent-connectors.md` and the compatibility checklist.
 Antigravity 默认策略需显式初始化宿主配置；运行时只校验。ACP 审批由宿主处理，且只允许一次性批准。
 拒绝时如果可用则选择 `reject_once`，但原生 CLI 仍可能结束 prompt；详见上述连接器文档和兼容性验收清单。
 
+## T3 Code v0.1.12 read-only discovery
+
+On a dedicated T3 deployment, set `"discoveryOnly": true` in the host-owned
+`CYRENE_SUBAGENT_CONFIG`. This exposes `t3_capabilities_<providerName>` with
+no inputs and uses the same authenticated MCP transport. The route checks the
+Navigator session root and the live T3 project ID and root first. The result
+reports the server version and only the configured provider instance and
+model found in `orchestrator_capabilities`. Catalog presence does not verify
+downstream login, quota, or permission to start a turn.
+
+Use a native **Read only** T3 OAuth grant for discovery. In the owning WSL
+session, an OAuth-capable local client dedicated to Navigator must initiate
+authorization for the environment's loopback MCP URL. The T3 entry is
+**Settings → Sharing & access → Use T3 Code in another app (MCP) → Something else…**.
+Use the client name **Cyrene Navigator**, public-client dynamic registration,
+and authorization code with PKCE S256. Approve **Read only** in the local
+browser and let the initiating client receive the loopback callback and
+exchange the code. The host can supply the resulting native MCP bearer to
+Navigator through the configured `tokenEnv` using its local secret provider.
+
+The adapter consumes that bearer at runtime. It does not initiate OAuth,
+manage callbacks, renew grants, or import another app's credential store.
+Keep the approval and callback on the originating computer. The MCP endpoint
+alone is safe to share but does not carry an approval. A discovery-only route
+registers no `subagent_*` dispatch tool and never sends a launch or interrupt.
+
+在宿主管理的专用 T3 路由设置 `"discoveryOnly": true` 后，可从正常的 Navigator
+工具入口核对 T3 v0.1.12 的已配置 provider 和模型。该路由只注册只读工具。使用
+T3 原生 **Read only** 授权，并由本机宿主通过 `tokenEnv` 注入凭据。
+
+## T3 Code v0.1.12 Supervised dispatch
+
+Set `"allowV012Dispatch": true` on a separate host-owned T3 deployment to
+accept v0.1.12 for dispatch using `subagent_<providerName>`. Keep the exact
+`projectId`, canonical `cwd`, provider `instanceId`, and model in config. A
+deployment cannot combine `allowV012Dispatch` and `discoveryOnly`. The default
+dispatch handshake still requires v0.1.13.
+
+A v0.1.12 launch checks the live project and the exact catalog model before
+sending `t3_thread_launch` with `approval-required/default`. It reads the
+persisted thread/run pair and requires a matching terminal run with the
+configured provider and model. It rejects a different executed model if T3
+reports one. A missing or uncertain launch receipt holds the dispatch for
+operator inspection.
+
+From the owning WSL account, with the pinned `DSH_ROOT` already prepared and a
+separate Navigator acceptance configuration, launch a trusted local Navigator
+process through the native OAuth handoff script.
+
+```sh
+CYRENE_SUBAGENT_CONFIG=/absolute/private/t3-acceptance.json \
+node scripts/t3-oauth-handoff.mjs --endpoint http://127.0.0.1:3773/mcp \
+  --access supervised --token-env CYRENE_T3_CODEX_TOKEN -- \
+  node scripts/serve-executor.mjs --host 127.0.0.1 --port 0
+```
+
+Choose **Supervised** for **Cyrene Navigator** in the browser on the same
+computer. For a discovery-only configuration pass `--access read-only`. The
+helper uses the pinned MCP SDK for dynamic registration and PKCE. It verifies
+the OAuth scope and the live runtime ceiling by a read-only call, then
+passes the bearer directly to the child process. It starts only the supplied
+command, and does not print or persist a bearer or approval link. Stop the
+temporary Navigator process when acceptance finishes.
+
+The live acceptance is one small dispatch from the Navigator main-agent tool
+in its configured project. Use a pre-approved provider and exact model and
+confirm the original T3 thread/run receipt and reply. Keep the T3 native UI
+available if an approval or question appears.
+
 ## T3 Code v0.1.13
 
 Add a `t3` deployment to the host-owned `CYRENE_SUBAGENT_CONFIG` file to expose

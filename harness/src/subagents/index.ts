@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-subagent/src/projection.ts'
 import { AntigravitySubagentProvider } from './antigravity.js'
 import { CodeBuddySubagentProvider } from './codebuddy.js'
 import { AcpSubagentProvider } from './acp.js'
-import { T3SubagentProvider, validateT3Deployment } from './t3.js'
+import { registerT3DiscoveryTool, T3SubagentProvider, validateT3Deployment } from './t3.js'
 import {
   resolveTiming,
   validateDeployment,
@@ -66,8 +66,12 @@ export function registerSubagents(ctx: Context, config: SubagentAdapterConfig): 
   try {
     for (const deployment of deployments) {
       if (deployment.backend === 't3') {
-        const provider = new T3SubagentProvider(deployment, config, timing.timeoutMs, activeRuns)
-        unregister.push(ctx.subagents.registerProvider(provider))
+        if (deployment.discoveryOnly) {
+          unregister.push(registerT3DiscoveryTool(ctx, deployment))
+        } else {
+          const provider = new T3SubagentProvider(deployment, config, timing.timeoutMs, activeRuns)
+          unregister.push(ctx.subagents.registerProvider(provider))
+        }
         continue
       }
       const Provider = {

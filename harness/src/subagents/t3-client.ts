@@ -4,8 +4,12 @@ import { isJsonObject } from './wire.js'
 const MAX_RESPONSE_BYTES = 1024 * 1024
 const PROTOCOL_VERSION = '2025-06-18'
 
+export type T3Version = '0.1.12' | '0.1.13'
+type T3ClientMode = 'dispatch' | 'discovery' | 'v012-dispatch' | 'grant-check'
+type T3ErrorKind = 'auth' | 'permission' | 'rate-limit' | 'protocol' | 'transport' | 'tool'
+
 export class T3TransportError extends Error {
-  constructor(readonly kind: 'auth' | 'protocol' | 'transport' | 'tool') {
+  constructor(readonly kind: T3ErrorKind) {
     super('T3 MCP ' + kind)
   }
 }
@@ -19,27 +23,42 @@ export class T3Client {
   private id = 0
   private session: string | null = null
 
-  constructor(private readonly endpoint: string, private readonly token: string) {}
+  constructor(
+    private readonly endpoint: string,
+    private readonly token: string,
+    private readonly mode: T3ClientMode = 'dispatch',
+  ) {}
 
-  async connect(signal: AbortSignal): Promise<void> {
+  async connect(signal: AbortSignal): Promise<T3Version> {
     const response = await this.send('initialize', {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
       clientInfo: { name: 'cyrene-navigator-t3', version: '1' },
     }, signal)
     const result = response.result
-    if (!isJsonObject(result) || !isJsonObject(result.serverInfo)
-      || result.protocolVersion !== PROTOCOL_VERSION
-      || !['0.1.13', 'v0.1.13'].includes(String(result.serverInfo.version))) {
+    if (!isJsonObject(result) || !isJsonObject(result.serverInfo) || result.protocolVersion !== PROTOCOL_VERSION) {
+      throw new T3TransportError('protocol')
+    }
+    const version = String(result.serverInfo.version).replace(/^v/u, '')
+    if (version !== '0.1.13' && !(this.mode !== 'dispatch' && version === '0.1.12')) {
       throw new T3TransportError('protocol')
     }
     await this.send('notifications/initialized', undefined, signal)
+    return version
   }
 
-  async call(tool: T3Tool, args: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
+  async call(
+    tool: T3Tool | 'orchestrator_capabilities', args: Record<string, unknown>, signal: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if ((this.mode === 'discovery' && tool !== 't3_project_list' && tool !== 'orchestrator_capabilities')
+      || (this.mode === 'grant-check' && tool !== 'orchestrator_capabilities')) {
+      throw new T3TransportError('permission')
+    }
     const envelope = await this.send('tools/call', { name: tool, arguments: args }, signal)
     if (!isJsonObject(envelope.result)) throw new T3TransportError('protocol')
-    if (envelope.result.isError === true) throw new T3TransportError('tool')
+    if (envelope.result.isError === true) {
+      throw new T3TransportError(isPermissionFailure(envelope.result) ? 'permission' : 'tool')
+    }
     if (!isJsonObject(envelope.result.structuredContent)) throw new T3TransportError('protocol')
     return envelope.result.structuredContent
   }
@@ -57,7 +76,7 @@ export class T3Client {
       'Content-Type': 'application/json',
       Authorization: 'Bearer ' + this.token,
       'MCP-Protocol-Version': PROTOCOL_VERSION,
-      'T3-Mode-Limit': 'approval-required/default',
+      ...(this.mode === 'grant-check' ? {} : { 'T3-Mode-Limit': 'approval-required/default' }),
       ...(this.session === null ? {} : { 'Mcp-Session-Id': this.session }),
     }
   }
@@ -86,7 +105,8 @@ export class T3Client {
     if (!ok || id === undefined) {
       response.destroy()
       if (ok) return {}
-      throw new T3TransportError(status === 401 || status === 403 ? 'auth' : 'transport')
+      throw new T3TransportError(status === 401 ? 'auth' : status === 403 ? 'permission'
+        : status === 429 ? 'rate-limit' : 'transport')
     }
     if (method === 'initialize') {
       const session = response.headers['mcp-session-id']
@@ -96,6 +116,19 @@ export class T3Client {
     if (result.error !== undefined) throw new T3TransportError('tool')
     return result
   }
+}
+
+/** The tagged server serializes OrchestratorMcpFailure as a text item. Keep only the code. */
+function isPermissionFailure(result: Record<string, unknown>): boolean {
+  const permittedCodes = ['capability_denied', 'runtime_mode_escalation_denied', 'interaction_mode_escalation_denied']
+  const denied = (value: unknown) => isJsonObject(value)
+    && value._tag === 'OrchestratorMcpFailure' && permittedCodes.includes(String(value.code))
+  if (denied(result.structuredContent)) return true
+  if (!Array.isArray(result.content)) return false
+  return result.content.some(item => {
+    if (!isJsonObject(item) || item.type !== 'text' || typeof item.text !== 'string') return false
+    try { return denied(JSON.parse(item.text)) } catch { return false }
+  })
 }
 
 /** Bound reads and discard any unsolicited SSE frames. Only the matching JSON-RPC response escapes. */

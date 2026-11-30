@@ -938,7 +938,7 @@ test('Antigravity timeout produces an explicit cannot-execute receipt and reaps 
   await waitForProcessExit(start.pid);
 });
 
-async function t3Fixture(t, mode = 'success') {
+async function t3Fixture(t, mode = 'success', version = '0.1.13') {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'navigator-t3-fixture-')));
   const credential = 'fixture-t3-secret';
   const workspace = join(directory, 'project');
@@ -951,6 +951,7 @@ async function t3Fixture(t, mode = 'success') {
   const previous = priorEnvironment(route.tokenEnv);
   process.env[route.tokenEnv] = credential;
   const calls = [];
+  const methods = [];
   const events = [];
   const thread = { threadId: 'mcp:fixture-thread', runId: 'run:thread:mcp%3Afixture-thread:ordinal:1' };
   let interrupted = false;
@@ -958,6 +959,10 @@ async function t3Fixture(t, mode = 'success') {
   const server = createServer(async (request, response) => {
     if (request.method === 'DELETE') {
       response.writeHead(204).end();
+      return;
+    }
+    if (mode === 'rate-limit') {
+      response.writeHead(429).end('fixture rate limit');
       return;
     }
     if (request.headers.authorization !== 'Bearer ' + credential || mode === 'unauthorized') {
@@ -972,8 +977,9 @@ async function t3Fixture(t, mode = 'success') {
       if (sse) response.writeHead(200, { 'content-type': 'text/event-stream' }).end(': fixture\r\n\r\nevent: message\r\ndata: ' + json + '\r\n\r\n');
       else response.writeHead(200, { 'content-type': 'application/json' }).end(json);
     };
+    methods.push(rpc.method);
     if (rpc.method === 'initialize') {
-      reply({ protocolVersion: '2025-06-18', serverInfo: { name: 't3-code', version: '0.1.13' }, capabilities: {} });
+      reply({ protocolVersion: '2025-06-18', serverInfo: { name: 't3-code', version }, capabilities: {} });
       return;
     }
     if (rpc.method === 'notifications/initialized') {
@@ -984,30 +990,76 @@ async function t3Fixture(t, mode = 'success') {
     calls.push({ name, args, limit: request.headers['t3-mode-limit'] });
     const result = (value, sse) => reply({ structuredContent: value }, sse);
     const waiting = mode === 'approval' && !interrupted;
+    const status = interrupted ? 'interrupted' : waiting ? 'waiting'
+      : (mode === 'failed' || mode === 'provider-quota') ? 'failed' : 'completed';
     switch (name) {
       case 't3_project_list':
         result({ projects: [{ id: route.projectId, workspaceRoot: mode === 'wrong-root' ? tmpdir() : route.cwd }], nextCursor: null });
         break;
+      case 'orchestrator_capabilities': {
+        if (mode === 'malformed-capabilities') {
+          result({ providers: null });
+          break;
+        }
+        const capability = (providerInstanceId, models) => ({
+          providerInstanceId, models, displayName: null, driverKind: 'codex',
+          runtimeModes: mode === 'no-supervised' ? ['full-access'] : ['approval-required'],
+          canRunChildTask: true, canRunCrossProviderChildTask: true, constraints: [],
+        });
+        result({
+          parentThreadId: null, inheritedProviderInstanceId: null, inheritedModel: null,
+          runtimeMode: 'approval-required', interactionMode: 'default',
+          providers: [
+            capability(route.instanceId, mode === 'unavailable-model' ? [{ id: 'unconfigured-model' }]
+              : [{ id: route.model }, { id: 'unconfigured-model' }]),
+            capability('unconfigured-provider', [{ id: route.model }]),
+          ],
+          features: {
+            appOwnedSubagents: true, asyncPolling: true, cancellation: true, batchThreadCreation: true,
+            threadManagement: true, incrementalThreadRead: true, scheduledTasks: true, maxBatchThreads: 20,
+          },
+        }, true);
+        break;
+      }
       case 't3_thread_launch':
+        if (mode === 'read-only-grant') {
+          reply({ isError: true, content: [{ type: 'text', text: JSON.stringify({
+            _tag: 'OrchestratorMcpFailure', code: 'capability_denied', message: 'read only; ' + credential,
+          }) }] });
+          return;
+        }
         if (mode === 'lost-launch') {
           request.socket.destroy();
           return;
         }
-        result({ ...thread, projectId: route.projectId, modelSelection: { instanceId: route.instanceId, model: route.model } });
+        result({
+          ...thread, projectId: route.projectId, status: 'starting',
+          modelSelection: { instanceId: route.instanceId, model: route.model },
+        });
         break;
       case 't3_thread_wait':
         if (mode === 'lost-read' && waits++ === 0) {
           request.socket.destroy();
           return;
         }
-        result({ ...thread, status: interrupted ? 'interrupted' : waiting ? 'waiting' : mode === 'failed' ? 'failed' : 'completed' }, true);
+        result({ ...thread, status, timedOut: waiting }, true);
         break;
       case 't3_thread_read':
         result({
           thread: { threadId: thread.threadId, projectId: route.projectId, model: route.model,
             providerInstanceId: route.instanceId, runtimeMode: 'approval-required', interactionMode: 'default',
-            worktreePath: null, pendingRequestCount: waiting ? 1 : 0 },
-          items: [
+            worktreePath: null, activeRunId: waiting ? thread.runId : null, pendingRequestCount: waiting ? 1 : 0 },
+          recentRuns: [
+            { runId: 'different-run', providerInstanceId: 'unconfigured-provider', model: 'unconfigured-model', status: 'completed' },
+            { runId: mode === 'missing-terminal-run' ? 'unrelated-terminal-run' : thread.runId,
+              providerInstanceId: route.instanceId, model: route.model, status,
+              executedModel: mode === 'executed-fallback' ? 'unconfigured-model' : route.model },
+          ],
+          items: args.view === 'activity' ? [
+            { sourceThreadId: thread.threadId, runId: 'different-run', type: 'error', position: 4, text: 'Quota exhausted in another run.' },
+            { sourceThreadId: thread.threadId, runId: thread.runId, type: 'error', position: 3,
+              text: mode === 'provider-quota' ? 'Third-party quota reached. ' + credential : 'Unclassified error. ' + credential },
+          ] : [
             { sourceThreadId: thread.threadId, runId: 'different-run', type: 'assistant_message', position: 3, text: 'Unrelated later answer.' },
             { sourceThreadId: thread.threadId, runId: thread.runId, type: 'assistant_message', position: 2, text: 'T3 fixture reply.' },
           ],
@@ -1043,20 +1095,28 @@ async function t3Fixture(t, mode = 'success') {
     restoreEnvironment(route.tokenEnv, previous);
     await rm(directory, { recursive: true, force: true });
   });
-  return { route, calls, events, register };
+  return { route, calls, methods, events, register };
 }
 
 const T3_FIXTURE_PROMPT = 'Read only.\n$literal && echo fixture';
+const T3_DISCOVERY_TOOL = 't3_capabilities_t3_codex';
 
 class T3RoutingModel extends LlmAdapter {
+  constructor(toolName = 'subagent_t3_codex', args = { description: 'Read only fixture task', prompt: T3_FIXTURE_PROMPT }) {
+    super();
+    this.toolName = toolName;
+    this.args = args;
+  }
+
   async *stream(options) {
     const toolResult = options.messages.findLast(message => message.role === 'tool');
     if (toolResult === undefined) {
       const id = ToolCallId('fixture-t3-call');
-      const args = JSON.stringify({ description: 'Read only fixture task', prompt: T3_FIXTURE_PROMPT });
+      const args = JSON.stringify(this.args);
+      const name = this.toolName;
       yield { type: 'block-start', index: 0, blockType: 'tool-call' };
-      yield { type: 'tool-call-delta', index: 0, id, name: 'subagent_t3_codex', argumentsDelta: args };
-      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'subagent_t3_codex', arguments: args } };
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } };
       yield { type: 'finish', reason: { kind: 'tool-calls' } };
       return;
     }
@@ -1081,6 +1141,7 @@ test('T3 reaches the configured provider through Navigator main-agent tool dispa
       pluginsDir: join(route.cwd, 'plugins'), enableWorkflows: false,
       customLlmAdapter: { provider: 't3-test-parent', adapter: new T3RoutingModel() }, model: 'mock-v1',
     });
+    assert.equal(app.ctx.tools.get('t3_capabilities_t3_codex'), undefined);
     const outcome = await app.executor.executeTask({ prompt: 'Delegate the T3 fixture task.', cwd: route.cwd });
     assert.equal(outcome.status, 'completed', outcome.error);
     assert.match(outcome.output, /T3 fixture reply/u);
@@ -1167,3 +1228,161 @@ for (const [mode, expected, launches] of [
     await run.dispose();
   });
 }
+
+
+async function runT3ToolFixture(route, toolName, args, cwd = route.cwd) {
+  const configPath = join(route.cwd, 't3-tool-deployment.json');
+  await writeFile(configPath, JSON.stringify({ deployments: [route] }), { mode: 0o600 });
+  const app = await createExecutorApp({
+    testMode: true, authTokenEnv: 'CYRENE_T3_FIXTURE_EXECUTOR_TOKEN', watchPlugins: false,
+    pluginsDir: join(route.cwd, 'plugins'), enableWorkflows: false, subagentConfigPath: configPath,
+    customLlmAdapter: { provider: 't3-test-parent', adapter: new T3RoutingModel(toolName, args) },
+    model: 'mock-v1',
+  });
+  try {
+    assert.notEqual(app.ctx.tools.get(toolName), undefined);
+    assert.equal(app.ctx.tools.get(route.discoveryOnly ? 'subagent_t3_codex' : T3_DISCOVERY_TOOL), undefined);
+    const outcome = await app.executor.executeTask({ prompt: 'Run the configured Navigator T3 tool.', cwd });
+    assert.equal(outcome.status, 'completed', outcome.error);
+    return outcome.output;
+  } finally {
+    await app.executor.dispose();
+    await app.pluginManager?.dispose();
+    await app.ctx.fiber.dispose();
+  }
+}
+
+function runT3DiscoveryFixture(route, cwd = route.cwd) {
+  return runT3ToolFixture({ ...route, discoveryOnly: true }, T3_DISCOVERY_TOOL, {}, cwd);
+}
+
+test('T3 v0.1.12 discovery uses the Navigator tool and returns only the configured provider and model', async t => {
+  const { route, calls, methods } = await t3Fixture(t, 'success', '0.1.12');
+  const output = await runT3DiscoveryFixture(route);
+  assert.match(output, /0\.1\.12/u);
+  assert.match(output, /codex/u);
+  assert.match(output, /fixture-model/u);
+  assert.doesNotMatch(output, /unconfigured-model|unconfigured-provider|fixture-t3-secret/u);
+  assert.deepEqual(methods, ['initialize', 'notifications/initialized', 'tools/call', 'tools/call']);
+  assert.deepEqual(calls.map(call => [call.name, call.args]), [
+    ['t3_project_list', { cursor: 0, limit: 100 }],
+    ['orchestrator_capabilities', { search: route.model }],
+  ]);
+  assert.ok(calls.every(call => call.limit === 'approval-required/default'));
+});
+
+test('T3 v0.1.12 discovery fails before HTTP without a credential or the configured cwd', async t => {
+  const { route, methods } = await t3Fixture(t, 'success', '0.1.12');
+  const outside = await runT3DiscoveryFixture(route, join(route.cwd, '..'));
+  assert.match(outside, /only from its configured project root/u);
+  delete process.env[route.tokenEnv];
+  const missingCredential = await runT3DiscoveryFixture(route);
+  assert.match(missingCredential, /requires a native MCP credential/u);
+  assert.deepEqual(methods, []);
+});
+
+test('T3 v0.1.12 discovery checks the remote project and rejects malformed capabilities', async t => {
+  const wrong = await t3Fixture(t, 'wrong-root', '0.1.12');
+  const wrongRoot = await runT3DiscoveryFixture(wrong.route);
+  assert.match(wrongRoot, /does not match the approved workspace/u);
+  assert.deepEqual(wrong.calls.map(call => call.name), ['t3_project_list']);
+  const malformed = await t3Fixture(t, 'malformed-capabilities', '0.1.12');
+  const badCapabilities = await runT3DiscoveryFixture(malformed.route);
+  assert.match(badCapabilities, /could not verify the live provider and model capabilities/u);
+  assert.deepEqual(malformed.calls.map(call => call.name), ['t3_project_list', 'orchestrator_capabilities']);
+});
+
+test('T3 still rejects v0.1.12 before a dispatch route can submit a launch', async t => {
+  const { route, calls, methods, register } = await t3Fixture(t, 'success', '0.1.12');
+  const run = await register().start(startRequest('t3-v012-dispatch-parent', route.cwd, new AbortController().signal));
+  const result = await run.result;
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.diagnostic, /expected v0\.1\.13 MCP response/u);
+  assert.deepEqual(methods, ['initialize']);
+  assert.deepEqual(calls, []);
+});
+
+
+test('T3 opt-in v0.1.12 dispatch uses the Navigator tool and returns just the matched terminal run', async t => {
+  const { route, calls } = await t3Fixture(t, 'success', '0.1.12');
+  const output = await runT3ToolFixture({ ...route, allowV012Dispatch: true }, 'subagent_t3_codex', {
+    description: 'Fixture dispatch', prompt: T3_FIXTURE_PROMPT,
+  });
+  assert.match(output, /T3 fixture reply/u);
+  assert.doesNotMatch(output, /Unrelated later answer/u);
+  assert.deepEqual(calls.map(call => call.name), [
+    't3_project_list', 'orchestrator_capabilities', 't3_thread_launch',
+    't3_thread_wait', 't3_thread_read',
+  ]);
+  const [, capability, launch, wait, read] = calls;
+  assert.deepEqual(capability.args, { search: route.model });
+  assert.deepEqual(launch.args.modelSelection, { instanceId: route.instanceId, model: route.model });
+  assert.deepEqual(launch.args.workspaceStrategy, { type: 'root' });
+  assert.equal(launch.args.projectId, route.projectId);
+  assert.equal(launch.args.runtimeMode, 'approval-required');
+  assert.equal(launch.args.interactionMode, 'default');
+  assert.equal(launch.args.message, T3_FIXTURE_PROMPT);
+  assert.deepEqual(wait.args, {
+    threadId: 'mcp:fixture-thread', runId: 'run:thread:mcp%3Afixture-thread:ordinal:1', timeoutMs: 1_200,
+  });
+  assert.equal(read.args.runLimit, 50);
+  assert.ok(calls.every(call => call.limit === 'approval-required/default'));
+});
+
+test('T3 opt-in v0.1.12 never launches when the configured model or Supervised mode is unavailable', async t => {
+  for (const mode of ['unavailable-model', 'no-supervised']) {
+    const { route, calls, register } = await t3Fixture(t, mode, '0.1.12');
+    route.allowV012Dispatch = true;
+    const run = await register().start(startRequest('t3-v012-unavailable', route.cwd, new AbortController().signal));
+    const result = await run.result;
+    assert.equal(result.stopReason, 'error');
+    assert.match(result.diagnostic, /does not advertise/u);
+    assert.deepEqual(calls.map(call => call.name), ['t3_project_list', 'orchestrator_capabilities']);
+  }
+});
+
+test('T3 opt-in v0.1.12 rejects a missing terminal run or provider model fallback', async t => {
+  for (const [mode, expected] of [
+    ['missing-terminal-run', /expected v0\.1\.12 or v0\.1\.13 MCP response/u],
+    ['executed-fallback', /terminal run does not match the configured provider and model/u],
+  ]) {
+    const { route, calls, register } = await t3Fixture(t, mode, '0.1.12');
+    route.allowV012Dispatch = true;
+    const run = await register().start(startRequest('t3-v012-wrong-result', route.cwd, new AbortController().signal));
+    const result = await run.result;
+    assert.equal(result.stopReason, 'error');
+    assert.deepEqual(result.output, []);
+    assert.match(result.diagnostic, expected);
+    assert.equal(calls.filter(call => call.name === 't3_thread_launch').length, 1);
+  }
+});
+
+test('T3 opt-in v0.1.12 distinguishes OAuth, permission, throttling and matched provider quota', async t => {
+  for (const [mode, expected, launches] of [
+    ['unauthorized', /refused the native MCP credential \(expired or invalid\)/u, 0],
+    ['read-only-grant', /requires an approved Supervised MCP connection/u, 1],
+    ['rate-limit', /MCP endpoint rate-limited the request/u, 0],
+    ['provider-quota', /reports provider quota exhausted/u, 1],
+    ['failed', /T3 run failed/u, 1],
+  ]) {
+    const { route, calls, register } = await t3Fixture(t, mode, '0.1.12');
+    route.allowV012Dispatch = true;
+    const run = await register().start(startRequest('t3-v012-diagnostic', route.cwd, new AbortController().signal));
+    const result = await run.result;
+    assert.equal(result.stopReason, 'error');
+    assert.match(result.diagnostic, expected);
+    assert.doesNotMatch(result.diagnostic, /fixture-t3-secret/u);
+    assert.equal(calls.filter(call => call.name === 't3_thread_launch').length, launches);
+  }
+});
+
+test('T3 opt-in v0.1.12 holds an uncertain launch across a repeat invocation', async t => {
+  const { route, calls, register } = await t3Fixture(t, 'lost-launch', '0.1.12');
+  route.allowV012Dispatch = true;
+  const request = startRequest('t3-v012-uncertain', route.cwd, new AbortController().signal);
+  const first = await register().start(request);
+  assert.match((await first.result).diagnostic, /Dispatch is held/u);
+  const repeat = await register().start(request);
+  assert.match((await repeat.result).diagnostic, /retry is held/u);
+  assert.equal(calls.filter(call => call.name === 't3_thread_launch').length, 1);
+});

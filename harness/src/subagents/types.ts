@@ -99,6 +99,10 @@ export interface T3SubagentDeployment {
   readonly projectId: string
   readonly instanceId: string
   readonly model: string
+  /** Expose only the capabilities tool. Accepts v0.1.12 without enabling dispatch. */
+  readonly discoveryOnly?: boolean
+  /** Opt in to Supervised dispatch against the v0.1.12 MCP contract. */
+  readonly allowV012Dispatch?: boolean
   /** Private host directory containing dispatch reservations and T3 thread/run IDs. */
   readonly receiptDir: string
 }
