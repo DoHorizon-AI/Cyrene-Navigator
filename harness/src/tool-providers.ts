@@ -32,6 +32,13 @@ import type {
 } from './responsibility-authority.ts';
 
 export type { ConnectorResourceProjection } from './responsibility-authority.ts';
+import {
+  assertConfiguredOwnerProjection,
+  assertOperatorWorkflowPlanCurrent,
+  sealOperatorWorkflowEvent,
+  verifyOperatorWorkflowSeal,
+} from './operator-workflows.js';
+import type { OperatorWorkflowClaims, OperatorWorkflowRuntimeConfig } from './operator-workflows.js';
 
 const MAX_PROVIDER_COUNT = 128;
 const MAX_TOOL_COUNT = 512;
@@ -89,6 +96,7 @@ export interface ToolProviderRegistrationOptions {
   readonly githubBindingDisplayHints?: ReadonlyMap<string, GithubBindingDisplayHint>;
   /** Private Exchange-exported ListTools snapshot; still intersected with host authorization. */
   readonly connectorToolCatalogSnapshot?: unknown;
+  readonly operatorWorkflow?: OperatorWorkflowRuntimeConfig;
 }
 
 /** Human-readable repository context for a host-configured GitHub binding. */
@@ -352,7 +360,7 @@ export async function registerToolProviders(
         }
         registeredCount += 1;
         if (registeredCount > MAX_TOOL_COUNT) throw new TypeError('Tool provider catalog exceeds its configured tool limit');
-        const name = publicToolName(binding.bindingId, tool.id);
+        const name = providerToolRuntimeName(binding.bindingId, tool.id);
         if (names.has(name)) throw new TypeError('Tool provider names collide after normalization');
         names.add(name);
         registrations.push(ctx.tools.register(createDefinition(options, binding, tool, name)));
@@ -459,6 +467,14 @@ function createDefinition(
       const sessionId = execution.agent?.session.id === undefined ? undefined : String(execution.agent.session.id);
       const taskId = sessionId === undefined ? undefined : options.taskIdForSession(sessionId);
       const taskBridge = taskId === undefined ? options.bridge : options.bridgeForTask?.(taskId) ?? options.bridge;
+      if (taskId?.startsWith('operator-')) {
+        if (!options.connectorAuthorization) throw new Error('Operator connector authorization is unavailable');
+        const operatorClaims = await readOperatorWorkflowForTask(options, taskId, execution.signal);
+        if (operatorClaims === undefined) throw new Error('Operator task provenance is missing or invalid');
+        return executeAuthorizedProviderCall(
+          options, binding, tool, argumentsValue, execution, taskId, operatorClaims.actor, operatorClaims,
+        );
+      }
       if (options.connectorAuthorization !== undefined) {
         if (!taskId) throw new Error('Connector tools require a durable Navigator task');
         const trustedBinding = options.connectorAuthorization.bindings.get(binding.bindingId);
@@ -467,7 +483,7 @@ function createDefinition(
         if (taskId.startsWith('teams-')) {
           const teamsCaller = await readTeamsCallerForTask(taskBridge, taskId, execution.signal);
           if (teamsCaller === undefined) throw new Error('Trusted Teams task caller identity is missing');
-          return executeTeamsProviderCall({ ...options, bridge: taskBridge }, binding, tool, argumentsValue, execution, taskId, teamsCaller);
+          return executeAuthorizedProviderCall({ ...options, bridge: taskBridge }, binding, tool, argumentsValue, execution, taskId, teamsCaller);
         }
         if (!options.backgroundTaskAuthority) {
           throw new Error('Background connector authorization is unavailable');
@@ -490,7 +506,7 @@ function createDefinition(
         if (principal === undefined) {
           throw new Error('Background task is outside its active responsibility authorization');
         }
-        return executeTeamsProviderCall(
+        return executeAuthorizedProviderCall(
           { ...options, bridge: taskBridge }, binding, tool, argumentsValue, execution, taskId, principal,
         );
       }
@@ -632,17 +648,35 @@ async function readTeamsCallerForTask(
   return { issuer, subject, tenantId, conversationKind: 'channel' };
 }
 
-async function executeTeamsProviderCall(
+async function readOperatorWorkflowForTask(
+  options: ToolProviderRegistrationOptions,
+  taskId: string,
+  signal: AbortSignal,
+): Promise<OperatorWorkflowClaims | undefined> {
+  const task = objectValue(await options.bridge.request(`/tasks/${encodeURIComponent(taskId)}`, 'GET', undefined, signal), 'durable task');
+  if (task.metadata === null || typeof task.metadata !== 'object' || Array.isArray(task.metadata)) return undefined;
+  const metadata = task.metadata as Record<string, unknown>;
+  if (!Object.hasOwn(metadata, 'operatorWorkflow')) return undefined;
+  const config = options.operatorWorkflow;
+  if (!config) throw new Error('Operator workflow trust is not configured');
+  const claims = verifyOperatorWorkflowSeal(config, metadata.operatorWorkflow, taskId);
+  await assertConfiguredOwnerProjection(config);
+  await assertOperatorWorkflowPlanCurrent(config, claims.purpose);
+  return claims;
+}
+
+async function executeAuthorizedProviderCall(
   options: ToolProviderRegistrationOptions,
   binding: ProviderBinding,
   tool: ProviderTool,
   args: Record<string, JsonValue>,
   execution: ToolRunContext,
   taskId: string,
-  caller: TeamsTaskCaller | ResponsibilityPrincipal,
+  caller: TeamsTaskCaller | ResponsibilityPrincipal | OperatorWorkflowClaims['actor'],
+  operatorClaims?: OperatorWorkflowClaims,
 ): Promise<unknown> {
   const authorization = options.connectorAuthorization;
-  if (!authorization) throw new Error('Teams connector authorization is unavailable');
+  if (!authorization) throw new Error('Connector authorization is unavailable');
   const hostBinding = authorization.bindings.get(binding.bindingId);
   const toolAuthorization = hostBinding?.tools.find(item => item.toolId === tool.id);
   if (!hostBinding || !toolAuthorization) {
@@ -724,11 +758,17 @@ async function executeTeamsProviderCall(
   }
   const readbackForUnresolvedWrite = !toolAuthorization.mutating
     && unresolved.some(item => isMatchingUnresolvedConnectorWrite(item, taskId, providerId, profileRef));
+  if (operatorClaims !== undefined && Date.now() >= operatorClaims.deadlineAt) {
+    throw new Error('Operator workflow deadline expired before grant issuance');
+  }
   const grant = await authorization.client.mintGrant(grantRequest, execution.signal);
-  if (toolAuthorization.mutating || readbackForUnresolvedWrite) {
+  if (operatorClaims !== undefined && grant.organizationId !== operatorClaims.organizationId) {
+    throw new Error('Exchange grant organization does not match the configured operator scope');
+  }
+  if (toolAuthorization.mutating || readbackForUnresolvedWrite || operatorClaims !== undefined) {
     operation = await beginOperation(
       options.bridge, execution, taskId, binding, tool, actualArguments, operationId,
-      toolAuthorization.mutating ? receiptTarget : readbackReceiptTarget, scopeLock,
+      toolAuthorization.mutating || !readbackForUnresolvedWrite ? receiptTarget : readbackReceiptTarget, scopeLock,
     );
     if (operation.duplicate || operation.status !== 'started') {
       throw new Error('An operation receipt already exists; reconcile it before retrying this provider call');
@@ -745,6 +785,7 @@ async function executeTeamsProviderCall(
           profileRef,
           operationId,
           targetDigestSha256,
+          ...(operatorClaims === undefined ? {} : { grantRef: grant.grantRef }),
         },
       }, AbortSignal.timeout(5_000));
     }
@@ -783,6 +824,36 @@ async function executeTeamsProviderCall(
       }, AbortSignal.timeout(5_000)).catch(() => undefined);
     }
     throw abortError(execution.signal);
+  }
+
+  if (operatorClaims !== undefined && operation !== undefined) {
+    const operatorEvent = sealOperatorWorkflowEvent(options.operatorWorkflow!.hmacKey, {
+      kind: 'connector_grant_issued',
+      workflowId: operatorClaims.workflowId,
+      workTaskId: taskId,
+      planSha256: operatorClaims.planSha256,
+      callId: String(execution.callId),
+      bindingId: binding.bindingId,
+      providerId,
+      operationId,
+      workOperationId: operation.id,
+      grantRef: grant.grantRef,
+      issuedAt: Date.now(),
+    });
+    try {
+      await options.bridge.mutate(execution, `/tasks/${encodeURIComponent(taskId)}/events`, 'POST', {
+        event: { type: 'operator.workflow.event', operatorEvent },
+      });
+    } catch {
+      await options.bridge.request(`/operations/${encodeURIComponent(operation.id)}`, 'PATCH', {
+        status: 'verified', evidence: {
+          outcome: 'dispatch_not_started', effect: toolAuthorization.mutating ? 'write' : 'read',
+          bindingId: binding.bindingId, providerId, profileRef, operationId,
+          targetDigestSha256, grantRef: grant.grantRef,
+        },
+      }, AbortSignal.timeout(5_000)).catch(() => undefined);
+      throw new Error('Operator dispatch receipt could not be persisted; the provider call was not started');
+    }
   }
 
   let providerResponse: Awaited<ReturnType<ExchangeConnectorAuthorizationClient['callProviderOperation']>>;
@@ -840,6 +911,7 @@ async function executeTeamsProviderCall(
             profileRef,
             operationId,
             targetDigestSha256,
+            ...(operatorClaims === undefined ? {} : { grantRef: grant.grantRef }),
             status: error.status ?? null,
           },
         }, AbortSignal.timeout(5_000)).catch(() => undefined);
@@ -852,6 +924,7 @@ async function executeTeamsProviderCall(
           profileRef,
           operationId,
           targetDigestSha256,
+          ...(operatorClaims === undefined ? {} : { grantRef: grant.grantRef }),
           ...(error instanceof ExchangeConnectorRequestError ? { status: error.status ?? null } : {}),
         });
         if (toolAuthorization.mutating) {
@@ -881,6 +954,7 @@ async function executeTeamsProviderCall(
       profileRef,
       operationId,
       targetDigestSha256,
+      ...(operatorClaims === undefined ? {} : { grantRef: grant.grantRef }),
       ...(operationRef === undefined ? {} : { operationRef }),
       isError: result.isError === true,
       ...(toolAuthorization.mutating || !knownOutcome ? {} : {
@@ -922,13 +996,17 @@ async function executeTeamsProviderCall(
   }
   const returned = withProviderOutcome(result, effectiveOutcome, operationRef);
   let finalResult = returned;
-  if (!toolAuthorization.mutating && operation !== undefined) {
+  if ((!toolAuthorization.mutating && operation !== undefined) || operatorClaims !== undefined) {
     const structured = returned.structuredContent !== undefined
       && returned.structuredContent !== null && typeof returned.structuredContent === 'object'
       && !Array.isArray(returned.structuredContent)
       ? { ...(returned.structuredContent as Record<string, JsonValue>) }
       : {};
-    structured.workOperationId = operation.id;
+    if (operation !== undefined) structured.workOperationId = operation.id;
+    if (operatorClaims !== undefined) {
+      structured.grantRef = grant.grantRef;
+      structured.providerOutcome = effectiveOutcome;
+    }
     finalResult = { ...returned, structuredContent: structured };
   }
   return successfulResult(finalResult);
@@ -1811,7 +1889,7 @@ function validateProviderConstraints(
 }
 
 /** Build a stable, short tool name that cannot alias another binding/tool pair. */
-function publicToolName(bindingId: string, toolId: string): string {
+export function providerToolRuntimeName(bindingId: string, toolId: string): string {
   const slug = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/gu, '_').replace(/^_+|_+$/gu, '').slice(0, 12) || 'tool';
   const hash = createHash('sha256').update(bindingId).update('\0').update(toolId).digest('hex').slice(0, 12);
   return `tool_provider_${slug(bindingId)}_${slug(toolId)}_${hash}`;

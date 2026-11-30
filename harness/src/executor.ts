@@ -7,13 +7,15 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import type { IncomingMessage, ServerResponse, Server } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
 import { brandString } from '@deepseek-ai/dsh-brand';
+import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent, AgentHandle, AgentOptions, ModelSelection, ModelSelectionRef } from '@deepseek-ai/dsh-agent';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import type { TokenUsage } from '@deepseek-ai/dsh-llm';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { DynamicPluginManager } from './plugin-manager.js';
@@ -49,7 +51,7 @@ import {
 import type { ModelRoute } from './model-policy.js';
 import type { ConversationExecutionBackend } from './codebuddy-acp-execution.js';
 import type { WorkflowSourceTaskReceipt } from './workflows/store.js';
-import { getConnectorToolCatalog } from './tool-providers.js';
+import { getConnectorToolCatalog, providerToolRuntimeName } from './tool-providers.js';
 import { VOLATILE_CONVERSATION_SESSION_PREFIX } from './persistence.js';
 import { collectPluginContributions, recheckExternalProofs } from './conversation-plugin-hooks.js';
 import type {
@@ -65,6 +67,22 @@ import type {
   ConversationSummaryProviderV1,
   TrustedTurnContext,
 } from './features/conversation-memory.js';
+
+import {
+  assertConfiguredOwnerProjection,
+  assertOperatorWorkflowPlanCurrent,
+  operatorIdempotencyDigest,
+  sealOperatorWorkflowClaims,
+  sealOperatorWorkflowEvent,
+  stepKey,
+  verifyOperatorWorkflowEvent,
+  verifyOperatorWorkflowSeal,
+} from './operator-workflows.js';
+import type {
+  OperatorWorkflowClaims,
+  OperatorWorkflowPlanStep,
+  OperatorWorkflowRuntimeConfig,
+} from './operator-workflows.js';
 
 const DEFAULT_PRIVATE_TEAMS_NOTIFICATION_TIMEOUT_MS = 75_000;
 const PRIVATE_TEAMS_NOTIFICATION_CLAIM_LIMIT = 1;
@@ -246,6 +264,7 @@ export interface ExecutorConfig {
   readonly authTokenEnv?: string;
   readonly allowedOrigins?: readonly string[];
   readonly teams?: TeamsExecutorConfig;
+  readonly operatorWorkflow?: OperatorWorkflowRuntimeConfig;
   readonly revalidateExchangeAuthorization?: (
     sessionId: string,
     connectionId: string,
@@ -370,6 +389,7 @@ class TaskDispatchPausedError extends Error {
 const TERMINAL_STATUSES = new Set<TaskStatus>(['completed', 'failed', 'aborted']);
 /** Bound Work-state refresh frequency while waiting for drain completion. */
 const DRAIN_STATUS_POLL_INTERVAL_MS = 500;
+const MAX_ACTIVE_OPERATOR_WORKFLOWS = 16;
 const INTERRUPTED_STATUSES = new Set<TaskStatus>(['running', 'waiting_approval', 'waiting_input']);
 const PAUSED_STATUSES = new Set<TaskStatus>(['waiting_approval', 'waiting_input', 'awaiting_user_authorization']);
 const SAFE_CONTINUATION_TOOLS = new Set([
@@ -395,6 +415,21 @@ interface TaskWaiter {
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
   readonly onAbort: () => void;
+}
+
+interface OperatorWorkflowState {
+  readonly workflowId: string;
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly claims: OperatorWorkflowClaims;
+  readonly internalTask: InternalTaskState;
+  readonly startKey: string;
+  readonly deadlineTimer?: ReturnType<typeof setTimeout>;
+  readonly replayed?: boolean;
+  stepAdmissionKey?: string;
+  stepKey?: string;
+  stepIdempotencyDigest?: string;
+  stepPromise?: Promise<Record<string, unknown>>;
 }
 
 /** Bound active work, keep one background lane, and schedule foreground waiters first. */
@@ -526,6 +561,8 @@ export class NavigatorExecutor {
   private legacyWorkActorId?: string;
   private readonly agentModelSelections = new WeakMap<Agent, ModelSelectionRef>();
   private readonly sessionTails = new Map<string, Promise<void>>();
+  private readonly operatorWorkflows = new Map<string, OperatorWorkflowState>();
+  private readonly operatorStarts = new Map<string, Promise<OperatorWorkflowState>>();
   private readonly taskLimiter: TaskConcurrencyLimiter;
   private readonly instanceId = randomUUID();
   private drainGeneration = 0;
@@ -1278,6 +1315,14 @@ export class NavigatorExecutor {
     const actorRecord = await this.config.workActorClients?.resolveTask(taskId);
     const record = actorRecord?.task ?? await this.getTask(taskId);
     if (!record) throw new Error('Task not found');
+    if (record.id.startsWith('operator-')) {
+      throw new ExecutorRequestError(409, 'OPERATOR_DISPATCH_DENIED',
+        'Operator tasks can run only through their active plan-bound workflow.');
+    }
+    if (this.hasOperatorSession(record.sessionId)) {
+      throw new ExecutorRequestError(409, 'OPERATOR_SESSION_RESERVED',
+        'An operator workflow Session cannot be shared with another task.');
+    }
     const params: ExecuteTaskParams = {
       taskId,
       sessionId: record.sessionId,
@@ -1353,6 +1398,747 @@ export class NavigatorExecutor {
     return this.config.workState;
   }
 
+  /** Admit one owner-approved, plan-bound workflow into the existing durable Work store. */
+  private async startOperatorWorkflow(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const config = this.operatorWorkflowConfig();
+    if (this.drainToken !== undefined) {
+      throw new ExecutorRequestError(409, 'EXECUTOR_DRAINING', 'The executor is draining.');
+    }
+    const allowed = ['planSha256', 'idempotencyKey', 'purpose', 'parentWorkflowId'];
+    assertExactBodyKeys(body, allowed, ['planSha256', 'idempotencyKey']);
+    this.assertOperatorPlanDigest(body.planSha256);
+    const idempotencyKey = operatorRequestText(body.idempotencyKey, 'idempotencyKey', 200);
+    const requestedPurpose = body.purpose === undefined ? 'acceptance' : body.purpose;
+    if (requestedPurpose !== 'acceptance' && requestedPurpose !== 'cleanup') {
+      throw new ExecutorRequestError(400, 'OPERATOR_PURPOSE_INVALID', 'Operator workflow purpose is invalid.');
+    }
+    const purpose = requestedPurpose === 'acceptance' ? 'run' : 'cleanup';
+    const parentWorkflowId = body.parentWorkflowId === undefined
+      ? undefined : operatorUuid(body.parentWorkflowId, 'parentWorkflowId');
+    if ((purpose === 'cleanup') !== (parentWorkflowId !== undefined)) {
+      throw new ExecutorRequestError(400, 'OPERATOR_PARENT_REQUIRED', 'Cleanup workflows must identify their parent workflow.');
+    }
+    if (purpose === 'cleanup' && ![...config.steps.values()].some(step => step.cleanupOnly)) {
+      throw new ExecutorRequestError(409, 'OPERATOR_CLEANUP_NOT_CONFIGURED', 'No cleanup-only steps are pinned in this plan.');
+    }
+    await assertOperatorWorkflowPlanCurrent(config, purpose);
+    await assertConfiguredOwnerProjection(config);
+    if (parentWorkflowId !== undefined) await this.assertCleanupParent(parentWorkflowId);
+
+    const keyDigest = operatorIdempotencyDigest(canonicalJson({
+      planSha256: config.approvedPlanSha256,
+      idempotencyKey: operatorIdempotencyDigest(idempotencyKey),
+      purpose,
+      parentWorkflowId: parentWorkflowId ?? null,
+    }));
+    const activeAdmission = this.operatorStarts.get(keyDigest);
+    if (activeAdmission) return this.operatorWorkflowReceipt(await activeAdmission, true);
+
+    const pending = this.admitOperatorWorkflow(keyDigest, purpose, parentWorkflowId);
+    this.operatorStarts.set(keyDigest, pending);
+    try {
+      const state = await pending;
+      if (state.replayed) this.operatorStarts.delete(keyDigest);
+      return this.operatorWorkflowReceipt(state, state.replayed === true);
+    } catch (error: unknown) {
+      this.operatorStarts.delete(keyDigest);
+      throw error;
+    }
+  }
+
+  private async admitOperatorWorkflow(
+    idempotencyDigest: string,
+    purpose: 'run' | 'cleanup',
+    parentWorkflowId?: string,
+  ): Promise<OperatorWorkflowState> {
+    const config = this.operatorWorkflowConfig();
+    const existing = await this.findOperatorWorkflowByIdempotency(idempotencyDigest);
+    if (existing !== undefined) {
+      const active = this.operatorWorkflows.get(existing.claims.workflowId);
+      if (active) return active;
+      return {
+        workflowId: existing.claims.workflowId,
+        taskId: existing.claims.taskId,
+        sessionId: existing.claims.sessionId,
+        claims: existing.claims,
+        internalTask: stateFromRecord(existing.record),
+        startKey: idempotencyDigest,
+        replayed: true,
+      };
+    }
+    if (this.operatorWorkflows.size >= MAX_ACTIVE_OPERATOR_WORKFLOWS) {
+      throw new ExecutorRequestError(429, 'OPERATOR_WORKFLOW_CAPACITY', 'The operator workflow capacity is full.');
+    }
+    if (this.drainToken !== undefined) {
+      throw new ExecutorRequestError(409, 'EXECUTOR_DRAINING', 'The executor is draining.');
+    }
+
+    const workflowId = randomUUID();
+    const taskId = `operator-${workflowId}`;
+    const sessionId = `operator-session-${workflowId}`;
+    const admittedAt = Date.now();
+    const authorizationDeadline = purpose === 'cleanup' ? config.cleanupExpiresAt : config.runExpiresAt;
+    const deadlineAt = Math.min(admittedAt + 900_000, authorizationDeadline);
+    if (deadlineAt <= admittedAt) {
+      throw new ExecutorRequestError(409, 'OPERATOR_PLAN_AUTHORIZATION_EXPIRED',
+        'The approved plan stage has expired and cannot admit another workflow.');
+    }
+    const claims: OperatorWorkflowClaims = {
+      schemaVersion: 1,
+      origin: 'operator',
+      workflowId,
+      planTaskId: config.logicalTaskId,
+      planSha256: config.approvedPlanSha256,
+      workspaceId: config.workspaceId,
+      organizationId: config.organizationId,
+      taskId,
+      sessionId,
+      actor: config.owner,
+      purpose,
+      ...(parentWorkflowId === undefined ? {} : { parentWorkflowId }),
+      idempotencyDigest,
+      admittedAt,
+      deadlineAt,
+    };
+    let record: TaskRecord;
+    try {
+      record = await this.config.workState.createTask({
+        id: taskId,
+        sessionId,
+        prompt: `Owner operator workflow for ${config.logicalTaskId}`,
+        metadata: { operatorWorkflow: sealOperatorWorkflowClaims(config, claims) },
+      });
+      if (record.status !== 'queued') {
+        throw new ExecutorRequestError(409, 'OPERATOR_TASK_ALREADY_EXISTS', 'The operator workflow task already exists.');
+      }
+      const claim = await this.config.workState.claimTask(taskId);
+      if (!claim.claimed || claim.task.status !== 'running') {
+        throw new ExecutorRequestError(409, 'OPERATOR_TASK_CLAIM_FAILED', 'The operator workflow task could not be claimed.');
+      }
+      record = claim.task;
+    } catch (error: unknown) {
+      const orphan = await this.config.workState.getTask(taskId).catch(() => undefined);
+      if (orphan?.status === 'queued') {
+        await this.config.workState.patchTask(taskId, {
+          status: 'failed', error: 'Operator workflow admission did not complete; no provider call was made.',
+        }).catch(() => undefined);
+      }
+      throw error;
+    }
+
+    const syntheticAgent = {
+      id: `operator-agent-${workflowId}`,
+      session: { id: sessionId },
+      cancel: () => undefined,
+    } as unknown as Agent;
+    const internalTask: InternalTaskState = {
+      id: taskId,
+      sessionId,
+      executionClass: recordExecutionClass(record),
+      prompt: record.prompt,
+      record,
+      output: '',
+      reasoning: '',
+      abortController: new AbortController(),
+      subscribers: new Set(),
+      agent: syntheticAgent,
+      eventChain: Promise.resolve(),
+      patchChain: Promise.resolve(),
+    };
+    let state!: OperatorWorkflowState;
+    const remainingMs = Math.max(0, deadlineAt - Date.now());
+    const deadlineTimer = setTimeout(() => { void this.expireOperatorWorkflow(workflowId); }, remainingMs);
+    deadlineTimer.unref?.();
+    state = {
+      workflowId, taskId, sessionId, claims, internalTask,
+      startKey: idempotencyDigest,
+      deadlineTimer,
+    };
+    this.operatorWorkflows.set(workflowId, state);
+    this.tasks.set(taskId, internalTask);
+    this.activeTaskBySessionId.set(sessionId, taskId);
+    try {
+      await this.appendOperatorEvent(state, {
+        kind: 'workflow_admitted', workflowId, workTaskId: taskId,
+        planTaskId: config.logicalTaskId, planSha256: config.approvedPlanSha256,
+        purpose, admittedAt, deadlineAt,
+      });
+    } catch (error: unknown) {
+      await this.closeOperatorWorkflow(state, 'failed', 'Operator workflow admission receipt could not be persisted.');
+      throw error;
+    }
+    return state;
+  }
+
+  private async findOperatorWorkflowByIdempotency(
+    idempotencyDigest: string,
+  ): Promise<{ claims: OperatorWorkflowClaims; record: TaskRecord } | undefined> {
+    const config = this.operatorWorkflowConfig();
+    let cursor: string | undefined;
+    for (let pageNumber = 0; pageNumber < 100; pageNumber += 1) {
+      const page = await this.config.workState.listTasks({ cursor, limit: 100 });
+      for (const record of page.items) {
+        const seal = record.metadata?.operatorWorkflow;
+        if (seal === undefined) continue;
+        try {
+          const claims = verifyOperatorWorkflowSeal(config, seal, record.id, Date.now(), false);
+          if (claims.idempotencyDigest === idempotencyDigest) return { claims, record };
+        } catch {
+          continue;
+        }
+      }
+      if (!page.nextCursor) return undefined;
+      cursor = page.nextCursor;
+    }
+    throw new ExecutorRequestError(503, 'OPERATOR_IDEMPOTENCY_LOOKUP_LIMIT',
+      'Operator workflow idempotency lookup exceeded its bounded history window.');
+  }
+
+  /** Schedule exactly one server-plan tool call through the existing DSH ToolRuntime. */
+  private async startOperatorWorkflowStep(
+    workflowId: string,
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const config = this.operatorWorkflowConfig();
+    if (this.drainToken !== undefined) {
+      throw new ExecutorRequestError(409, 'EXECUTOR_DRAINING', 'The executor is draining.');
+    }
+    assertExactBodyKeys(body, ['planSha256', 'stage', 'stepId', 'idempotencyKey'],
+      ['planSha256', 'stage', 'stepId', 'idempotencyKey']);
+    this.assertOperatorPlanDigest(body.planSha256);
+    const stage = operatorRequestText(body.stage, 'stage', 64);
+    const stepId = operatorRequestText(body.stepId, 'stepId', 128);
+    const idempotencyKey = operatorRequestText(body.idempotencyKey, 'idempotencyKey', 200);
+    const state = this.operatorWorkflows.get(workflowId);
+    if (!state) {
+      throw new ExecutorRequestError(409, 'OPERATOR_WORKFLOW_NOT_RESUMABLE',
+        'This workflow is not active in the current executor; inspect its status or start a cleanup workflow.');
+    }
+    this.assertWorkflowActive(state);
+    const planStep = config.steps.get(stepKey(stage, stepId));
+    if (!planStep || (state.claims.purpose === 'cleanup') !== planStep.cleanupOnly) {
+      throw new ExecutorRequestError(403, 'OPERATOR_STEP_NOT_IN_PLAN', 'The requested step is not allowed for this workflow purpose.');
+    }
+    this.assertPlanStepBinding(planStep);
+    await assertOperatorWorkflowPlanCurrent(config, state.claims.purpose);
+    const keyDigest = operatorIdempotencyDigest(canonicalJson({
+      workflowId, planSha256: config.approvedPlanSha256, stage, stepId,
+      idempotencyKey: operatorIdempotencyDigest(idempotencyKey),
+    }));
+    if (state.stepAdmissionKey !== undefined) {
+      if (state.stepAdmissionKey === keyDigest) {
+        return this.operatorStepInProgressReceipt(state, stage, stepId, true);
+      }
+      throw new ExecutorRequestError(409, 'OPERATOR_STEP_IN_PROGRESS', 'Another workflow step is being admitted.');
+    }
+    if (state.stepPromise && state.stepIdempotencyDigest !== keyDigest) {
+      throw new ExecutorRequestError(409, 'OPERATOR_STEP_IN_PROGRESS', 'Another workflow step is still running.');
+    }
+    state.stepAdmissionKey = keyDigest;
+    try {
+      const durableTask = await this.config.workState.getTask(state.taskId);
+      if (!durableTask) throw new ExecutorRequestError(404, 'OPERATOR_WORKFLOW_NOT_FOUND', 'Operator workflow task not found.');
+      const durableClaims = verifyOperatorWorkflowSeal(
+        config, durableTask.metadata?.operatorWorkflow, state.taskId,
+      );
+      if (canonicalJson(durableClaims as never) !== canonicalJson(state.claims as never)) {
+        throw new ExecutorRequestError(403, 'OPERATOR_PROVENANCE_CHANGED', 'The durable operator provenance no longer matches this workflow.');
+      }
+      await assertConfiguredOwnerProjection(config);
+      await assertOperatorWorkflowPlanCurrent(config, state.claims.purpose);
+      const existingEvents = await this.readOperatorEvents(state);
+      const priorStart = existingEvents.find(event => event.kind === 'step_started'
+        && event.stage === stage && event.stepId === stepId);
+      if (priorStart !== undefined) {
+        if (priorStart.idempotencyDigest !== keyDigest) {
+          throw new ExecutorRequestError(409, 'OPERATOR_STEP_IDEMPOTENCY_CONFLICT',
+            'This plan step already has a different idempotency key.');
+        }
+        const completed = existingEvents.find(event => event.kind === 'step_finished'
+          && event.stage === stage && event.stepId === stepId
+          && event.idempotencyDigest === keyDigest);
+        if (completed !== undefined) return this.operatorStepReceipt(state, completed, true);
+        if (state.stepPromise && state.stepIdempotencyDigest === keyDigest) {
+          return this.operatorStepInProgressReceipt(state, stage, stepId, true);
+        }
+        const grants = existingEvents.filter(event => event.kind === 'connector_grant_issued'
+          && event.workflowId === workflowId && event.callId === priorStart.callId);
+        return this.operatorStepReceipt(state, {
+          ...priorStart,
+          kind: 'step_finished',
+          status: grants.length > 0 ? 'unknown' : 'failed',
+          ...(grants.length > 0 ? {
+            workOperationId: grants.at(-1)!.workOperationId,
+            grantRef: grants.at(-1)!.grantRef,
+          } : {}),
+        }, true);
+      }
+      const callId = `operator-${operatorIdempotencyDigest(canonicalJson({ workflowId, stage, stepId, keyDigest })).slice(0, 48)}`;
+      await this.appendOperatorEvent(state, {
+        kind: 'step_started', workflowId, workTaskId: state.taskId,
+        planTaskId: config.logicalTaskId, planSha256: config.approvedPlanSha256,
+        stage, stepId, idempotencyDigest: keyDigest, callId, startedAt: Date.now(),
+      });
+      state.stepKey = stepKey(stage, stepId);
+      state.stepIdempotencyDigest = keyDigest;
+      state.stepPromise = new Promise<Record<string, unknown>>(resolve => {
+        setImmediate(() => {
+          const stepDeadlineAt = Math.min(state.claims.deadlineAt, Date.now() + planStep.timeoutSeconds * 1_000);
+          void this.runOperatorWorkflowStep(state, planStep, callId, keyDigest, stepDeadlineAt).then(resolve, () => {
+            resolve(this.operatorStepInProgressReceipt(state, stage, stepId, false));
+          });
+        });
+      });
+      return this.operatorStepInProgressReceipt(state, stage, stepId, false);
+    } finally {
+      if (state.stepAdmissionKey === keyDigest) state.stepAdmissionKey = undefined;
+    }
+  }
+
+  private async runOperatorWorkflowStep(
+    state: OperatorWorkflowState,
+    planStep: OperatorWorkflowPlanStep,
+    callId: string,
+    idempotencyDigest: string,
+    stepDeadlineAt: number,
+  ): Promise<Record<string, unknown>> {
+    const config = this.operatorWorkflowConfig();
+    let receipt: Record<string, unknown>;
+    try {
+      this.assertWorkflowActive(state);
+      const remainingStepMs = Math.max(1, stepDeadlineAt - Date.now());
+      const stepSignal = AbortSignal.any([
+        state.internalTask.abortController.signal,
+        AbortSignal.timeout(remainingStepMs),
+      ]);
+      await this.taskLimiter.run(state.internalTask.executionClass, stepSignal, async () => {
+        this.taskLimiter.assertDispatchAllowed();
+        this.assertWorkflowActive(state);
+        await assertOperatorWorkflowPlanCurrent(config, state.claims.purpose);
+        await assertConfiguredOwnerProjection(config);
+        if (state.claims.parentWorkflowId !== undefined) {
+          await this.assertCleanupParent(state.claims.parentWorkflowId);
+        }
+        const toolName = providerToolRuntimeName(planStep.bindingId, planStep.toolId);
+        if (!this.ctx.tools.schemas().some(schema => schema.name === toolName)) {
+          throw new ExecutorRequestError(503, 'OPERATOR_TOOL_NOT_REGISTERED',
+            'The pinned connector tool is not registered in the current ToolRuntime.');
+        }
+        const priorEvents = await this.readOperatorEvents(state);
+        const lineageEvents = state.claims.parentWorkflowId === undefined
+          ? priorEvents
+          : [
+            ...await this.readOperatorEventsByTask(
+              `operator-${state.claims.parentWorkflowId}`, state.claims.parentWorkflowId,
+            ),
+            ...priorEvents,
+          ];
+        const argumentsValue = resolveOperatorPlanArguments(planStep, config.steps, lineageEvents);
+        if (Buffer.byteLength(canonicalJson(argumentsValue as never), 'utf8') > 1_500_000) {
+          throw new ExecutorRequestError(413, 'OPERATOR_RESOLVED_ARGUMENTS_TOO_LARGE',
+            'Resolved plan arguments exceed the configured limit.');
+        }
+        const result = await this.ctx.tools.execute({
+          name: toolName,
+          callId: ToolCallId(callId),
+          arguments: structuredClone(argumentsValue),
+          signal: stepSignal,
+          agent: state.internalTask.agent,
+        }) as unknown as { isError?: boolean; value?: unknown };
+        const value = objectValue(result.value, 'operator ToolRuntime result');
+        const structured = value.structuredContent !== undefined
+          ? objectValue(value.structuredContent, 'operator provider structured result')
+          : {};
+        const dispatchEvents = (await this.readOperatorEvents(state)).filter(event =>
+          event.kind === 'connector_grant_issued' && event.callId === callId);
+        const grantEvent = dispatchEvents.at(-1);
+        const rawOutcome = structured.providerOutcome ?? structured.outcome;
+        const providerOutcome = isProviderOutcome(rawOutcome) ? rawOutcome : undefined;
+        const resultStatus = providerOutcome === 'failed' ? 'failed'
+          : providerOutcome === 'uncertain' ? 'unknown'
+            : result.isError === true ? grantEvent === undefined ? 'failed' : 'unknown'
+              : 'completed';
+        const safeResult = projectOperatorResult(structured, planStep.resultPaths);
+        const resultSha256 = sha256(canonicalJson(safeResult as never));
+        const workOperationId = textOrUndefined(structured.workOperationId) ?? textOrUndefined(grantEvent?.workOperationId);
+        const grantRef = textOrUndefined(structured.grantRef) ?? textOrUndefined(grantEvent?.grantRef);
+        const operationRef = textOrUndefined(structured.operationRef);
+        await this.appendOperatorEvent(state, {
+          kind: 'step_finished', workflowId: state.workflowId, workTaskId: state.taskId,
+          planSha256: config.approvedPlanSha256, stage: planStep.stage, stepId: planStep.stepId,
+          idempotencyDigest, status: resultStatus,
+          ...(providerOutcome === undefined ? {} : { providerOutcome }),
+          ...(workOperationId === undefined ? {} : { workOperationId }),
+          ...(grantRef === undefined ? {} : { grantRef }),
+          ...(operationRef === undefined ? {} : { operationRef }),
+          ...(resultSha256 === undefined ? {} : { resultSha256 }),
+          safeResult: safeResult as never,
+          completedAt: Date.now(),
+        });
+        receipt = {
+          origin: 'operator', workflowId: state.workflowId, workTaskId: state.taskId,
+          stage: planStep.stage, stepId: planStep.stepId, status: resultStatus, duplicate: false,
+          ...(workOperationId === undefined ? {} : { workOperationId }),
+          ...(grantRef === undefined ? {} : { grantRef }),
+          ...(providerOutcome === undefined ? {} : { providerOutcome }),
+          ...(operationRef === undefined ? {} : { operationRef }),
+          ...(resultSha256 === undefined ? {} : { resultSha256 }), safeResult,
+        };
+        if (resultStatus === 'unknown' || resultStatus === 'failed') {
+          await this.closeOperatorWorkflow(state, 'failed',
+            resultStatus === 'unknown' ? 'An operator connector result is unresolved.' : 'An operator connector step failed.');
+        }
+      });
+    } catch (error: unknown) {
+      const deadlineExpired = Date.now() >= state.claims.deadlineAt;
+      const grantEvent = (await this.readOperatorEvents(state).catch(() => []))
+        .find(event => event.kind === 'connector_grant_issued' && event.callId === callId);
+      const status = grantEvent === undefined ? 'failed' : 'unknown';
+      const workOperationId = textOrUndefined(grantEvent?.workOperationId);
+      const grantRef = textOrUndefined(grantEvent?.grantRef);
+      await this.appendOperatorEvent(state, {
+        kind: 'step_finished', workflowId: state.workflowId, workTaskId: state.taskId,
+        planSha256: config.approvedPlanSha256, stage: planStep.stage, stepId: planStep.stepId,
+        idempotencyDigest, status,
+        ...(workOperationId === undefined ? {} : { workOperationId }),
+        ...(grantRef === undefined ? {} : { grantRef }),
+        errorCode: error instanceof ExecutorRequestError ? error.code : 'OPERATOR_STEP_FAILED',
+        safeResult: {}, completedAt: Date.now(),
+      }).catch(() => undefined);
+      if (this.operatorWorkflows.has(state.workflowId)) {
+        await this.closeOperatorWorkflow(state, deadlineExpired ? 'aborted' : 'failed',
+          deadlineExpired ? 'Operator workflow exceeded its admission deadline.'
+            : status === 'unknown' ? 'An operator connector result is unresolved.' : 'An operator connector step failed.');
+      }
+      receipt = {
+        origin: 'operator', workflowId: state.workflowId, workTaskId: state.taskId,
+        stage: planStep.stage, stepId: planStep.stepId, status, duplicate: false,
+        ...(workOperationId === undefined ? {} : { workOperationId }),
+        ...(grantRef === undefined ? {} : { grantRef }), safeResult: {},
+      };
+    } finally {
+      state.stepPromise = undefined;
+      state.stepKey = undefined;
+      state.stepIdempotencyDigest = undefined;
+    }
+    return receipt!;
+  }
+
+  /** Return a signature-checked durable status projection without resuming any work. */
+  private async getOperatorWorkflowStatus(
+    workflowId: string,
+    planSha256: unknown,
+    stage?: string,
+    stepId?: string,
+  ): Promise<Record<string, unknown>> {
+    const config = this.operatorWorkflowConfig();
+    this.assertOperatorPlanDigest(planSha256);
+    if ((stage === undefined) !== (stepId === undefined)) {
+      throw new ExecutorRequestError(400, 'OPERATOR_STEP_FILTER_INVALID', 'Status filters require both stage and stepId.');
+    }
+    const taskId = `operator-${workflowId}`;
+    let record = await this.config.workState.getTask(taskId);
+    if (!record) throw new ExecutorRequestError(404, 'OPERATOR_WORKFLOW_NOT_FOUND', 'Operator workflow not found.');
+    const claims = verifyOperatorWorkflowSeal(config, record.metadata?.operatorWorkflow, taskId, Date.now(), false);
+    if (claims.workflowId !== workflowId) {
+      throw new ExecutorRequestError(404, 'OPERATOR_WORKFLOW_NOT_FOUND', 'Operator workflow not found.');
+    }
+    const active = this.operatorWorkflows.get(workflowId);
+    if (active && Date.now() >= claims.deadlineAt) {
+      await this.expireOperatorWorkflow(workflowId);
+      record = await this.config.workState.getTask(taskId) ?? record;
+    }
+    const stillActive = this.operatorWorkflows.get(workflowId);
+    const events = await this.readOperatorEventsByTask(taskId, workflowId);
+    const started = events.filter(event => event.kind === 'step_started');
+    const steps = started.map(start => {
+      const complete = events.find(event => event.kind === 'step_finished'
+        && event.stage === start.stage && event.stepId === start.stepId
+        && event.idempotencyDigest === start.idempotencyDigest);
+      if (complete !== undefined) return this.operatorStepReceiptFromClaims(claims, complete, false);
+      const current = stillActive?.stepKey === stepKey(String(start.stage), String(start.stepId));
+      const grant = events.some(event => event.kind === 'connector_grant_issued'
+        && event.callId === start.callId);
+      return {
+        origin: 'operator', workflowId, workTaskId: taskId,
+        stage: start.stage, stepId: start.stepId,
+        status: current ? 'in_progress' : grant ? 'unknown' : 'failed',
+        duplicate: true,
+        ...this.operatorGrantReceiptForCall(events, start.callId),
+      };
+    }).filter(item => stage === undefined || item.stage === stage && item.stepId === stepId);
+    const status = operatorExternalStatus(record.status, claims.deadlineAt);
+    return {
+      origin: 'operator', workflowId, planTaskId: claims.planTaskId,
+      workTaskId: taskId, sessionId: claims.sessionId, purpose: operatorExternalPurpose(claims.purpose),
+      planSha256: claims.planSha256,
+      status, admittedAt: claims.admittedAt, deadlineAt: claims.deadlineAt,
+      workTaskStatus: record.status,
+      ready: record.status === 'running' && stillActive !== undefined,
+      actor: { issuer: claims.actor.issuer, subject: claims.actor.subject, tenantId: claims.actor.tenantId },
+      ...(claims.parentWorkflowId === undefined ? {} : { parentWorkflowId: claims.parentWorkflowId }),
+      steps,
+    };
+  }
+
+  /** Close one bounded Work task after success, expiry, or a failed/unknown step. */
+  private async finishOperatorWorkflow(
+    workflowId: string,
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const config = this.operatorWorkflowConfig();
+    assertExactBodyKeys(body, ['planSha256', 'idempotencyKey'], ['planSha256', 'idempotencyKey']);
+    this.assertOperatorPlanDigest(body.planSha256);
+    const idempotencyKey = operatorRequestText(body.idempotencyKey, 'idempotencyKey', 200);
+    const idempotencyDigest = operatorIdempotencyDigest(canonicalJson({
+      workflowId,
+      planSha256: config.approvedPlanSha256,
+      idempotencyKey: operatorIdempotencyDigest(idempotencyKey),
+    }));
+    const state = this.operatorWorkflows.get(workflowId);
+    if (!state) {
+      const status = await this.getOperatorWorkflowStatus(workflowId, body.planSha256);
+      const events = await this.readOperatorEventsByTask(String(status.workTaskId), workflowId);
+      const prior = events.find(event => event.kind === 'workflow_finished'
+        && event.idempotencyDigest === idempotencyDigest);
+      if (prior) return { ...status, duplicate: true };
+      throw new ExecutorRequestError(409, 'OPERATOR_WORKFLOW_NOT_ACTIVE', 'The operator workflow is not active.');
+    }
+    this.assertWorkflowActive(state);
+    if (state.stepPromise || state.stepAdmissionKey !== undefined) {
+      throw new ExecutorRequestError(409, 'OPERATOR_STEP_IN_PROGRESS', 'A workflow step is still running.');
+    }
+    const events = await this.readOperatorEvents(state);
+    const incomplete = events.some(event => event.kind === 'step_started'
+      && !events.some(done => done.kind === 'step_finished'
+        && done.stage === event.stage && done.stepId === event.stepId
+        && done.idempotencyDigest === event.idempotencyDigest));
+    if (incomplete || events.some(event => event.kind === 'step_finished'
+      && ['unknown', 'failed'].includes(String(event.status)))) {
+      throw new ExecutorRequestError(409, 'OPERATOR_WORKFLOW_UNRESOLVED_STEP',
+        'The workflow has an unresolved or failed step and cannot finish successfully.');
+    }
+    const unresolved = await this.config.workState.listUnresolvedOperations({ limit: 500 });
+    if (unresolved.some(operation => operation.taskId === state.taskId)) {
+      throw new ExecutorRequestError(409, 'OPERATOR_WORKFLOW_UNRESOLVED_OPERATION',
+        'A connector operation is still unresolved; reconcile it before finishing.');
+    }
+    await this.closeOperatorWorkflow(state, 'completed', 'Operator workflow finished.', idempotencyDigest);
+    return this.operatorWorkflowReceipt(state, false);
+  }
+
+  private async closeOperatorWorkflow(
+    state: OperatorWorkflowState,
+    status: 'completed' | 'failed' | 'aborted',
+    message: string,
+    idempotencyDigest?: string,
+  ): Promise<void> {
+    if (TERMINAL_STATUSES.has(state.internalTask.record.status)) {
+      clearTimeout(state.deadlineTimer);
+      this.operatorWorkflows.delete(state.workflowId);
+      this.tasks.delete(state.taskId);
+      this.activeTaskBySessionId.delete(state.sessionId);
+      this.operatorStarts.delete(state.startKey);
+      return;
+    }
+    if (status !== 'completed') state.internalTask.abortController.abort(new Error(message));
+    await this.appendOperatorEvent(state, {
+      kind: 'workflow_finished', workflowId: state.workflowId, workTaskId: state.taskId,
+      planSha256: state.claims.planSha256, status, message,
+      ...(idempotencyDigest === undefined ? {} : { idempotencyDigest }),
+      finishedAt: Date.now(),
+    }).catch(() => undefined);
+    const task = await this.config.workState.patchTask(state.taskId, {
+      status,
+      ...(status === 'completed' ? {} : { error: message }),
+      output: status === 'completed' ? 'Operator workflow finished.' : '',
+    });
+    state.internalTask.record = task;
+    clearTimeout(state.deadlineTimer);
+    this.operatorWorkflows.delete(state.workflowId);
+    this.tasks.delete(state.taskId);
+    this.activeTaskBySessionId.delete(state.sessionId);
+    this.operatorStarts.delete(state.startKey);
+  }
+
+  private async expireOperatorWorkflow(workflowId: string): Promise<void> {
+    const state = this.operatorWorkflows.get(workflowId);
+    if (!state || TERMINAL_STATUSES.has(state.internalTask.record.status)) return;
+    try {
+      await this.closeOperatorWorkflow(state, 'aborted', 'Operator workflow exceeded its admission deadline.');
+    } catch {
+      state.internalTask.abortController.abort(new Error('Operator workflow deadline expired'));
+      clearTimeout(state.deadlineTimer);
+      this.tasks.delete(state.taskId);
+      this.activeTaskBySessionId.delete(state.sessionId);
+      this.operatorWorkflows.delete(workflowId);
+      this.operatorStarts.delete(state.startKey);
+    }
+  }
+
+  private async assertCleanupParent(parentWorkflowId: string): Promise<void> {
+    const config = this.operatorWorkflowConfig();
+    const taskId = `operator-${parentWorkflowId}`;
+    const activeParent = this.operatorWorkflows.get(parentWorkflowId);
+    if (activeParent && Date.now() >= activeParent.claims.deadlineAt) {
+      await this.expireOperatorWorkflow(parentWorkflowId);
+    }
+    const record = await this.config.workState.getTask(taskId);
+    if (!record) throw new ExecutorRequestError(404, 'OPERATOR_PARENT_NOT_FOUND', 'The cleanup parent workflow was not found.');
+    const parent = verifyOperatorWorkflowSeal(config, record.metadata?.operatorWorkflow, taskId, Date.now(), false);
+    const expired = Date.now() >= parent.deadlineAt;
+    const terminal = TERMINAL_STATUSES.has(record.status);
+    if (parent.workflowId !== parentWorkflowId || parent.purpose !== 'run'
+      || parent.planSha256 !== config.approvedPlanSha256
+      || parent.workspaceId !== config.workspaceId || (!expired && !terminal)) {
+      throw new ExecutorRequestError(409, 'OPERATOR_PARENT_NOT_CLOSED',
+        'Cleanup requires a closed or expired parent workflow from the same pinned plan.');
+    }
+  }
+
+  private operatorWorkflowReceipt(state: OperatorWorkflowState, duplicate: boolean): Record<string, unknown> {
+    return {
+      origin: 'operator', workflowId: state.workflowId,
+      planTaskId: state.claims.planTaskId, planSha256: state.claims.planSha256,
+      workTaskId: state.taskId, sessionId: state.sessionId,
+      purpose: operatorExternalPurpose(state.claims.purpose),
+      status: operatorExternalStatus(state.internalTask.record.status, state.claims.deadlineAt),
+      workTaskStatus: state.internalTask.record.status,
+      ready: state.internalTask.record.status === 'running' && this.operatorWorkflows.has(state.workflowId),
+      admittedAt: state.claims.admittedAt, deadlineAt: state.claims.deadlineAt,
+      duplicate,
+      ...(state.claims.parentWorkflowId === undefined ? {} : { parentWorkflowId: state.claims.parentWorkflowId }),
+    };
+  }
+
+  private operatorStepInProgressReceipt(
+    state: OperatorWorkflowState,
+    stage: string,
+    stepId: string,
+    duplicate: boolean,
+  ): Record<string, unknown> {
+    return {
+      origin: 'operator', workflowId: state.workflowId, workTaskId: state.taskId,
+      stage, stepId, status: 'in_progress', duplicate,
+      deadlineAt: state.claims.deadlineAt,
+    };
+  }
+
+  private operatorStepReceipt(
+    state: OperatorWorkflowState,
+    event: Readonly<Record<string, JsonValue>>,
+    duplicate: boolean,
+  ): Record<string, unknown> {
+    return this.operatorStepReceiptFromClaims(state.claims, event, duplicate);
+  }
+
+  private operatorStepReceiptFromClaims(
+    claims: OperatorWorkflowClaims,
+    event: Readonly<Record<string, JsonValue>>,
+    duplicate: boolean,
+  ): Record<string, unknown> {
+    return {
+      origin: 'operator', workflowId: claims.workflowId, workTaskId: claims.taskId,
+      stage: event.stage, stepId: event.stepId,
+      status: event.status, duplicate,
+      ...(typeof event.workOperationId === 'string' ? { workOperationId: event.workOperationId } : {}),
+      ...(typeof event.grantRef === 'string' ? { grantRef: event.grantRef } : {}),
+      ...(typeof event.providerOutcome === 'string' ? { providerOutcome: event.providerOutcome } : {}),
+      ...(typeof event.operationRef === 'string' ? { operationRef: event.operationRef } : {}),
+      ...(typeof event.resultSha256 === 'string' ? { resultSha256: event.resultSha256 } : {}),
+      ...(event.safeResult !== undefined ? { safeResult: event.safeResult } : {}),
+    };
+  }
+
+  private operatorGrantReceiptForCall(
+    events: readonly Readonly<Record<string, JsonValue>>[],
+    callId: unknown,
+  ): Record<string, unknown> {
+    const grant = [...events].reverse().find(event =>
+      event.kind === 'connector_grant_issued' && event.callId === callId);
+    if (!grant) return {};
+    return {
+      ...(typeof grant.workOperationId === 'string' ? { workOperationId: grant.workOperationId } : {}),
+      ...(typeof grant.grantRef === 'string' ? { grantRef: grant.grantRef } : {}),
+    };
+  }
+
+  private async readOperatorEvents(state: OperatorWorkflowState): Promise<Readonly<Record<string, JsonValue>>[]> {
+    return this.readOperatorEventsByTask(state.taskId, state.workflowId);
+  }
+
+  private async readOperatorEventsByTask(
+    taskId: string,
+    workflowId: string,
+  ): Promise<Readonly<Record<string, JsonValue>>[]> {
+    const config = this.operatorWorkflowConfig();
+    const output: Readonly<Record<string, JsonValue>>[] = [];
+    let cursor = 0;
+    for (let pageNumber = 0; pageNumber < 100; pageNumber += 1) {
+      const page = await this.config.workState.getEvents(taskId, cursor);
+      for (const row of page.events) {
+        const event = verifyOperatorWorkflowEvent(config.hmacKey, row.event);
+        if (event?.workflowId === workflowId && event.workTaskId === taskId) output.push(event);
+      }
+      const last = page.events.at(-1)?.seq;
+      if (last === undefined || last <= cursor) return output;
+      cursor = last;
+    }
+    throw new ExecutorRequestError(503, 'OPERATOR_EVENT_HISTORY_LIMIT',
+      'Operator workflow event history exceeded its bounded window.');
+  }
+
+  private async appendOperatorEvent(
+    state: OperatorWorkflowState,
+    claims: Record<string, JsonValue>,
+  ): Promise<void> {
+    const config = this.operatorWorkflowConfig();
+    const operatorEvent = sealOperatorWorkflowEvent(config.hmacKey, {
+      schemaVersion: 1,
+      workflowId: state.workflowId,
+      workTaskId: state.taskId,
+      planSha256: state.claims.planSha256,
+      ...claims,
+    });
+    await this.config.workState.appendEvent(state.taskId, {
+      type: 'operator.workflow.event', operatorEvent,
+    });
+  }
+
+  private assertWorkflowActive(state: OperatorWorkflowState): void {
+    if (Date.now() >= state.claims.deadlineAt || state.internalTask.abortController.signal.aborted) {
+      throw new ExecutorRequestError(409, 'OPERATOR_WORKFLOW_EXPIRED', 'The operator workflow deadline has expired.');
+    }
+    if (state.internalTask.record.status !== 'running' || !this.operatorWorkflows.has(state.workflowId)) {
+      throw new ExecutorRequestError(409, 'OPERATOR_WORKFLOW_NOT_ACTIVE', 'The operator workflow is no longer active.');
+    }
+  }
+
+  private assertOperatorPlanDigest(value: unknown): void {
+    const config = this.operatorWorkflowConfig();
+    if (typeof value !== 'string' || value !== config.approvedPlanSha256) {
+      throw new ExecutorRequestError(403, 'OPERATOR_PLAN_DIGEST_DENIED', 'The request does not match the pinned owner-approved plan.');
+    }
+  }
+
+  private assertPlanStepBinding(step: OperatorWorkflowPlanStep): void {
+    const config = this.operatorWorkflowConfig();
+    const binding = config.connectorBindings.get(step.bindingId);
+    const tool = binding?.tools.find(item => item.toolId === step.toolId);
+    if (!binding || !tool || tool.operationId !== step.operationId) {
+      throw new ExecutorRequestError(403, 'OPERATOR_STEP_BINDING_DENIED', 'The plan step no longer matches its launcher-owned connector binding.');
+    }
+    if (step.cleanupOnly && (tool.mutating !== (step.cleanupEffect === 'delete' || step.cleanupEffect === 'cancel'))) {
+      throw new ExecutorRequestError(403, 'OPERATOR_CLEANUP_EFFECT_DENIED', 'The cleanup step effect is outside the approved cleanup boundary.');
+    }
+  }
+
+  private operatorWorkflowConfig(): OperatorWorkflowRuntimeConfig {
+    const config = this.config.operatorWorkflow;
+    if (!config) throw new ExecutorRequestError(404, 'OPERATOR_WORKFLOW_DISABLED', 'Operator workflows are disabled.');
+    return config;
+  }
+
   /** Poll durable queued rows and race-safely claim each for execution.  中文：轮询持久排队记录并通过原子认领安全执行。 */
   async drainQueuedTasks(): Promise<number> {
     await this.ready;
@@ -1363,6 +2149,7 @@ export class NavigatorExecutor {
       - Number(recordExecutionClass(left.task) === 'foreground'));
     for (const { task: record, workState, actorAadObjectId } of queued) {
       if (this.drainToken !== undefined) return started;
+      if (record.id.startsWith('operator-') || this.hasOperatorSession(record.sessionId)) continue;
       if (record.metadata?.source === 'conversation-maintenance') continue;
       // V3 fixed-tool source tasks are resumed by their durable Schedule row only;
       // adopting them here as freeform Agent tasks would cross the no-LLM boundary.
@@ -1524,8 +2311,16 @@ export class NavigatorExecutor {
     }
     const requestedId = params.taskId ?? `task-${randomUUID()}`;
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/u.test(requestedId)) throw new TypeError('Invalid taskId');
+    if (requestedId.startsWith('operator-')) {
+      throw new ExecutorRequestError(409, 'OPERATOR_TASK_RESERVED',
+        'The operator task ID prefix is reserved for plan-bound workflows.');
+    }
     const existing = await workState.getTask(requestedId);
     if (existing) {
+      if (this.hasOperatorSession(existing.sessionId)) {
+        throw new ExecutorRequestError(409, 'OPERATOR_SESSION_RESERVED',
+          'An operator workflow Session cannot be shared with another task.');
+      }
       assertTaskActorScope(existing, actorAadObjectId);
       if (actorAadObjectId !== undefined) this.sessionActorById.set(existing.sessionId, actorAadObjectId);
       if (requestedExecutionClass !== undefined && recordExecutionClass(existing) !== requestedExecutionClass) {
@@ -1560,6 +2355,10 @@ export class NavigatorExecutor {
 
     const sessionId = brandString<SessionId>(params.sessionId ?? `session-${randomUUID()}`);
     if (typeof sessionId !== 'string' || sessionId.length < 1 || sessionId.length > 200) throw new TypeError('Invalid sessionId');
+    if (this.hasOperatorSession(sessionId)) {
+      throw new ExecutorRequestError(409, 'OPERATOR_SESSION_RESERVED',
+        'An operator workflow Session cannot be shared with another task.');
+    }
     let record: TaskRecord;
     try {
       record = await workState.createTask({
@@ -1574,6 +2373,10 @@ export class NavigatorExecutor {
       // A simultaneous retry may have won the durable ID race. Read it once and never start duplicate work.
       const raced = await workState.getTask(requestedId);
       if (!raced) throw error;
+      if (this.hasOperatorSession(raced.sessionId)) {
+        throw new ExecutorRequestError(409, 'OPERATOR_SESSION_RESERVED',
+          'An operator workflow Session cannot be shared with another task.');
+      }
       assertTaskActorScope(raced, actorAadObjectId);
       if (actorAadObjectId !== undefined) this.sessionActorById.set(raced.sessionId, actorAadObjectId);
       if (requestedExecutionClass !== undefined && recordExecutionClass(raced) !== requestedExecutionClass) {
@@ -2956,6 +3759,10 @@ export class NavigatorExecutor {
     };
   }
 
+  private hasOperatorSession(sessionId: string): boolean {
+    return sessionId.startsWith('operator-session-');
+  }
+
   /** Launch the authenticated HTTP listener; loopback is the safe default.  中文：启动认证 HTTP listener，默认仅绑定 loopback。 */
   async startServer(port: number, host = '127.0.0.1'): Promise<{ url: string; close: () => Promise<void> }> {
     if (this.httpServer) throw new Error('HTTP server is already running');
@@ -4154,6 +4961,10 @@ export class NavigatorExecutor {
       });
       return;
     }
+    if (url.pathname.startsWith('/internal/v1/operator/workflows')) {
+      await this.handleOperatorWorkflowHttp(method, url, req, res);
+      return;
+    }
     if (method === 'POST' && url.pathname === '/internal/v1/connectors/teams/events') {
       try {
         await this.ready;
@@ -4472,10 +5283,18 @@ export class NavigatorExecutor {
       const dispatchMatch = url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/dispatch$/u);
       if (method === 'POST' && dispatchMatch) {
         const taskId = decodeURIComponent(dispatchMatch[1]!);
+        if (taskId.startsWith('operator-')) {
+          throw new ExecutorRequestError(409, 'OPERATOR_DISPATCH_DENIED',
+            'Operator tasks can run only through their active plan-bound workflow.');
+        }
         const task = await this.config.workState.getTask(taskId);
         if (!task) {
           this.sendJson(res, 404, { error: 'Task not found' });
           return;
+        }
+        if (this.hasOperatorSession(task.sessionId)) {
+          throw new ExecutorRequestError(409, 'OPERATOR_SESSION_RESERVED',
+            'An operator workflow Session cannot be shared with another task.');
         }
         if (task.status === 'queued' && !this.tasks.has(taskId)) {
           this.adoptQueuedTask(task, { taskId, sessionId: task.sessionId, prompt: task.prompt });
@@ -4521,6 +5340,72 @@ export class NavigatorExecutor {
       const message = err instanceof Error ? err.message : 'Request failed';
       const status = err instanceof TypeError ? 400 : 500;
       this.sendJson(res, status, { error: message });
+    }
+  }
+
+  private async handleOperatorWorkflowHttp(
+    method: string,
+    url: URL,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const config = this.config.operatorWorkflow;
+    if (!config || !isLoopbackPeerAddress(req.socket.remoteAddress)) {
+      this.sendJson(res, 404, { code: 'OPERATOR_WORKFLOW_NOT_FOUND', error: 'Not found' });
+      return;
+    }
+    if (!this.isAuthorizedOperator(req)) {
+      this.sendJson(res, 401, { code: 'OPERATOR_AUTHENTICATION_REQUIRED', error: 'Bearer authentication is required.' }, {
+        'WWW-Authenticate': 'Bearer',
+      });
+      return;
+    }
+    try {
+      await this.ready;
+      const base = '/internal/v1/operator/workflows';
+      if (method === 'POST' && url.pathname === base) {
+        const body = await this.readJsonBody(req);
+        const receipt = await this.startOperatorWorkflow(body);
+        this.sendJson(res, receipt.duplicate === true ? 200 : 202, receipt);
+        return;
+      }
+      const stepsMatch = url.pathname.match(/^\/internal\/v1\/operator\/workflows\/([0-9a-f-]{36})\/steps$/u);
+      if (method === 'POST' && stepsMatch) {
+        const workflowId = operatorUuid(stepsMatch[1], 'workflowId');
+        const body = await this.readJsonBody(req);
+        const receipt = await this.startOperatorWorkflowStep(workflowId, body);
+        this.sendJson(res, receipt.status === 'in_progress' ? 202 : 200, receipt);
+        return;
+      }
+      const finishMatch = url.pathname.match(/^\/internal\/v1\/operator\/workflows\/([0-9a-f-]{36})\/finish$/u);
+      if (method === 'POST' && finishMatch) {
+        const workflowId = operatorUuid(finishMatch[1], 'workflowId');
+        const body = await this.readJsonBody(req);
+        this.sendJson(res, 200, await this.finishOperatorWorkflow(workflowId, body));
+        return;
+      }
+      const statusMatch = url.pathname.match(/^\/internal\/v1\/operator\/workflows\/([0-9a-f-]{36})$/u);
+      if (method === 'GET' && statusMatch) {
+        const workflowId = operatorUuid(statusMatch[1], 'workflowId');
+        const planSha256 = singleQueryValue(url, 'planSha256', true);
+        const stage = singleQueryValue(url, 'stage', false);
+        const stepId = singleQueryValue(url, 'stepId', false);
+        this.sendJson(res, 200, await this.getOperatorWorkflowStatus(workflowId, planSha256, stage, stepId));
+        return;
+      }
+      this.sendJson(res, 404, { code: 'OPERATOR_WORKFLOW_NOT_FOUND', error: 'Not found' });
+    } catch (error: unknown) {
+      if (error instanceof ExecutorRequestError) {
+        this.sendJson(res, error.status, { code: error.code, error: error.message });
+      } else if (error instanceof WorkStateHttpError) {
+        this.sendJson(res, error.status >= 500 ? 503 : error.status, {
+          code: 'OPERATOR_WORK_STATE_FAILED', error: 'Operator workflow state is unavailable.',
+        });
+      } else if (error instanceof TypeError || error instanceof SyntaxError) {
+        this.sendJson(res, 400, { code: 'OPERATOR_REQUEST_INVALID', error: 'Operator workflow request is invalid.' });
+      } else {
+        this.sendJson(res, 503, { code: 'OPERATOR_WORKFLOW_FAILED', error: 'Operator workflow processing failed.' });
+      }
     }
   }
 
@@ -4815,6 +5700,19 @@ export class NavigatorExecutor {
     return presented.length === expected.length && timingSafeEqual(presented, expected);
   }
 
+  private isAuthorizedOperator(req: IncomingMessage): boolean {
+    const config = this.config.operatorWorkflow;
+    if (!config) return false;
+    const expected = process.env[config.authTokenEnv];
+    const header = req.headers.authorization;
+    if (!expected || typeof header !== 'string') return false;
+    const match = /^Bearer ([^\s]+)$/u.exec(header);
+    if (!match) return false;
+    const actual = Buffer.from(match[1]!, 'utf8');
+    const expectedBytes = Buffer.from(expected, 'utf8');
+    return actual.length === expectedBytes.length && timingSafeEqual(actual, expectedBytes);
+  }
+
   private authorizationToken(): string | undefined {
     const principalTokenEnv = this.config.authTokenEnv ?? 'CYRENE_SESSION_TOKEN';
     return process.env[principalTokenEnv];
@@ -4967,6 +5865,9 @@ export class NavigatorExecutor {
       .map(task => task.completion)
       .filter((completion): completion is Promise<TaskOutcome> => completion !== undefined);
     if (this.teamsNotificationDrain !== undefined) pendingWork.push(this.teamsNotificationDrain);
+    for (const state of this.operatorWorkflows.values()) {
+      if (state.stepPromise !== undefined) pendingWork.push(state.stepPromise);
+    }
     await Promise.allSettled(pendingWork);
     if (this.httpServer) {
       const server = this.httpServer;
@@ -4975,6 +5876,9 @@ export class NavigatorExecutor {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
     this.tasks.clear();
+    for (const state of this.operatorWorkflows.values()) clearTimeout(state.deadlineTimer);
+    this.operatorWorkflows.clear();
+    this.operatorStarts.clear();
     this.agentTaskMap.clear();
     this.sessionTaskMap.clear();
   }
@@ -5801,6 +6705,176 @@ function taskParams(body: Record<string, any>): ExecuteTaskParams {
     ...(body.timeoutMs === undefined ? {} : { timeoutMs: body.timeoutMs }),
     stream: body.stream === true,
   };
+}
+
+function assertExactBodyKeys(
+  body: Record<string, unknown>,
+  allowed: readonly string[],
+  required: readonly string[],
+): void {
+  if (Object.keys(body).some(key => !allowed.includes(key)) || required.some(key => !Object.hasOwn(body, key))) {
+    throw new ExecutorRequestError(400, 'OPERATOR_REQUEST_INVALID', 'The operator request contains missing or unsupported fields.');
+  }
+}
+
+function operatorRequestText(value: unknown, label: string, maximum: number): string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > maximum
+    || !/^[\x21-\x7e]+$/u.test(value)) {
+    throw new ExecutorRequestError(400, 'OPERATOR_REQUEST_INVALID', `${label} is invalid.`);
+  }
+  return value;
+}
+
+function operatorUuid(value: unknown, label: string): string {
+  if (typeof value !== 'string'
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value)) {
+    throw new ExecutorRequestError(400, 'OPERATOR_REQUEST_INVALID', `${label} is invalid.`);
+  }
+  return value;
+}
+
+function singleQueryValue(url: URL, name: string, required: boolean): string | undefined {
+  const values = url.searchParams.getAll(name);
+  if (values.length > 1 || required && values.length !== 1 || !required && values.length > 0 && values[0] === '') {
+    throw new ExecutorRequestError(400, 'OPERATOR_QUERY_INVALID', `${name} query parameter is invalid.`);
+  }
+  return values[0];
+}
+
+function isLoopbackPeerAddress(value: string | undefined): boolean {
+  if (!value) return false;
+  const address = value.toLowerCase().split('%', 1)[0]!;
+  const mapped = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
+  if (isIP(mapped) === 4) {
+    const octets = mapped.split('.').map(Number);
+    return octets[0] === 127;
+  }
+  if (isIP(address) !== 6) return false;
+  return address === '::1';
+}
+
+function isProviderOutcome(value: unknown): value is 'verified' | 'pending' | 'uncertain' | 'failed' {
+  return value === 'verified' || value === 'pending' || value === 'uncertain' || value === 'failed';
+}
+
+function operatorExternalStatus(
+  status: TaskStatus,
+  deadlineAt: number,
+): 'running' | 'finished' | 'expired' | 'failed' {
+  if (status === 'completed') return 'finished';
+  if (status === 'failed') return 'failed';
+  if (status === 'aborted') return Date.now() >= deadlineAt ? 'expired' : 'failed';
+  if (status === 'running') return Date.now() >= deadlineAt ? 'expired' : 'running';
+  return 'failed';
+}
+
+function operatorExternalPurpose(purpose: OperatorWorkflowClaims['purpose']): 'acceptance' | 'cleanup' {
+  return purpose === 'run' ? 'acceptance' : 'cleanup';
+}
+
+function textOrUndefined(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function projectOperatorResult(
+  result: Readonly<Record<string, unknown>>,
+  paths: readonly string[],
+): Record<string, JsonValue> {
+  const projected: Record<string, JsonValue> = {};
+  if (paths.length === 0) {
+    const providerResult = Object.fromEntries(Object.entries(result).filter(([key]) =>
+      !['providerOutcome', 'outcome', 'grantRef', 'workOperationId'].includes(key)));
+    const sanitized = sanitizeOperatorJson(providerResult);
+    if (sanitized !== null && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
+      if (Buffer.byteLength(JSON.stringify(sanitized), 'utf8') <= 16_384) return sanitized;
+      return { resultOmitted: 'sanitized result exceeds the bounded response size' };
+    }
+    return {};
+  }
+  for (const path of paths) {
+    let value: unknown = result;
+    for (const segment of path.split('.')) {
+      if (Array.isArray(value) && /^\d+$/u.test(segment)) value = value[Number(segment)];
+      else if (value !== null && typeof value === 'object' && Object.hasOwn(value, segment)) {
+        value = (value as Record<string, unknown>)[segment];
+      } else {
+        value = undefined;
+        break;
+      }
+    }
+    const sanitized = sanitizeOperatorJson(value);
+    if (sanitized !== undefined) projected[path] = sanitized;
+  }
+  if (Buffer.byteLength(JSON.stringify(projected), 'utf8') > 16_384) {
+    return { resultOmitted: 'projected result exceeds the bounded response size' };
+  }
+  return projected;
+}
+
+/** Resolve only same-workflow references to earlier, signed, completed plan receipts. */
+function resolveOperatorPlanArguments(
+  step: OperatorWorkflowPlanStep,
+  plan: ReadonlyMap<string, OperatorWorkflowPlanStep>,
+  events: readonly Readonly<Record<string, JsonValue>>[],
+): Record<string, JsonValue> {
+  const resolveValue = (value: JsonValue): JsonValue => {
+    if (Array.isArray(value)) return value.map(resolveValue);
+    if (value === null || typeof value !== 'object') return value;
+    const row = value as Record<string, JsonValue>;
+    if (Object.hasOwn(row, '$fromStep') || Object.hasOwn(row, 'field')) {
+      if (Object.keys(row).length !== 2 || typeof row.$fromStep !== 'string' || typeof row.field !== 'string') {
+        throw new ExecutorRequestError(409, 'OPERATOR_PLAN_REFERENCE_INVALID',
+          'A pinned plan reference has an invalid shape.');
+      }
+      const source = plan.get(stepKey(step.stage, row.$fromStep));
+      if (!source || source.sequence >= step.sequence) {
+        throw new ExecutorRequestError(409, 'OPERATOR_PLAN_REFERENCE_ORDER',
+          'A plan reference must point to an earlier step in the same stage.');
+      }
+      const event = [...events].reverse().find(candidate => candidate.kind === 'step_finished'
+        && candidate.stage === source.stage && candidate.stepId === source.stepId
+        && candidate.status === 'completed');
+      if (!event || event.safeResult === null || typeof event.safeResult !== 'object'
+        || Array.isArray(event.safeResult) || !Object.hasOwn(event.safeResult, row.field)) {
+        throw new ExecutorRequestError(409, 'OPERATOR_PLAN_REFERENCE_UNAVAILABLE',
+          'The earlier step has no completed approved result field for this reference.');
+      }
+      return structuredClone(event.safeResult[row.field]!);
+    }
+    return Object.fromEntries(Object.entries(row).map(([key, item]) => [key, resolveValue(item)]));
+  };
+  const resolved = resolveValue(step.arguments);
+  if (resolved === null || typeof resolved !== 'object' || Array.isArray(resolved)) {
+    throw new ExecutorRequestError(400, 'OPERATOR_PLAN_ARGUMENTS_INVALID', 'Pinned plan arguments must resolve to an object.');
+  }
+  return resolved as Record<string, JsonValue>;
+}
+
+function sanitizeOperatorJson(value: unknown, depth = 0): JsonValue | undefined {
+  if (depth > 8) return undefined;
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string') {
+    if (value.length > 4_096) return undefined;
+    return value
+      .replace(/\bBearer\s+\S+/giu, 'Bearer [redacted]')
+      .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,})\b/gu, '[redacted]');
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 100).flatMap(item => {
+      const sanitized = sanitizeOperatorJson(item, depth + 1);
+      return sanitized === undefined ? [] : [sanitized];
+    });
+  }
+  if (value === null || typeof value !== 'object') return undefined;
+  const result: Record<string, JsonValue> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (/(?:secret|token|password|credential|authorization|api[_-]?key)/iu.test(key)) continue;
+    const sanitized = sanitizeOperatorJson(item, depth + 1);
+    if (sanitized !== undefined) result[key] = sanitized;
+    if (Object.keys(result).length >= 100) break;
+  }
+  return result;
 }
 
 function delay(ms: number): Promise<void> { return new Promise(resolve => setTimeout(resolve, ms)); }

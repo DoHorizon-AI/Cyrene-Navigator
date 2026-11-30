@@ -108,6 +108,8 @@ import type {
 } from './workflows/source-config.js';
 import type { WorkflowObservationPageRequest, WorkflowObservationSourceDriver } from './workflows/runtime.js';
 import { registerCloudConnections, validateCloudConnectionConfig } from './integrations/cloud-connections.js';
+import { loadOperatorWorkflowConfig } from './operator-workflows.js';
+import type { OperatorWorkflowRuntimeConfig } from './operator-workflows.js';
 import {
   ExchangeAuthorizationClient,
   registerExchangeAuthorizationTools,
@@ -183,6 +185,7 @@ export interface CreateExecutorAppOptions {
   readonly responsibilityTargets?: readonly ResponsibilityTargetConfig[];
   /** Test-only override for backend selection; production uses CYRENE_HARNESS_EXECUTION_BACKEND. */
   readonly executionBackend?: 'dsh' | 'codebuddy-acp' | 'antigravity-acp';
+  readonly operatorWorkflowConfigPath?: string;
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -242,6 +245,24 @@ export async function createExecutorApp(options: CreateExecutorAppOptions = {}) 
   const connectorToolCatalogSnapshot = connectorToolCatalogPath === undefined
     ? undefined
     : await readHostConnectorToolCatalog(resolve(connectorToolCatalogPath));
+  const operatorWorkflowConfigPath = options.operatorWorkflowConfigPath
+    ?? process.env.CYRENE_OPERATOR_WORKFLOW_CONFIG_FILE;
+  let operatorWorkflow: OperatorWorkflowRuntimeConfig | undefined;
+  if (operatorWorkflowConfigPath !== undefined) {
+    if (!workspaceId) throw new Error('Operator workflows require a configured Workspace');
+    if (teams === undefined) throw new Error('Operator workflows require the existing connector authorization client');
+    if (!persistenceUrl && !testMode) {
+      throw new Error('Operator workflows require durable Work state');
+    }
+    operatorWorkflow = await loadOperatorWorkflowConfig(
+      resolve(operatorWorkflowConfigPath), workspaceId, connectorBindings,
+    );
+    if (operatorWorkflow.owner.tenantId !== teams.tenantId.toLowerCase()
+      || teams.taskActorSubjectsFile === undefined
+      || resolve(teams.taskActorSubjectsFile) !== resolve(operatorWorkflow.actorProjectionFile)) {
+      throw new Error('Operator owner scope must use the configured Teams Directory actor projection');
+    }
+  }
   const exchangeIntegrationUrl = options.exchangeIntegrationUrl ?? process.env.CYRENE_EXCHANGE_INTEGRATION_URL;
   const cloudConfigPath = options.cloudConnectionConfigPath ?? process.env.CYRENE_CLOUD_PROFILE_CONFIG;
   const subagentConfigPath = options.subagentConfigPath ?? process.env.CYRENE_SUBAGENT_CONFIG;
@@ -627,6 +648,7 @@ export async function createExecutorApp(options: CreateExecutorAppOptions = {}) 
     modelFallbacks,
     ...(conversationBackend === undefined ? {} : { conversationBackend }),
     ...(teams === undefined ? {} : { teams }),
+    ...(operatorWorkflow === undefined ? {} : { operatorWorkflow }),
     allowedOrigins: options.allowedOrigins,
     ...(revalidateExchangeAuthorization === undefined ? {} : { revalidateExchangeAuthorization }),
     ...(readExchangeOperationState === undefined ? {} : { readExchangeOperationState }),
@@ -813,6 +835,7 @@ export async function createExecutorApp(options: CreateExecutorAppOptions = {}) 
           bindings: connectorBindings,
         },
       }),
+      ...(operatorWorkflow === undefined ? {} : { operatorWorkflow }),
       ...(connectorToolCatalogSnapshot === undefined ? {} : { connectorToolCatalogSnapshot }),
     });
   }
