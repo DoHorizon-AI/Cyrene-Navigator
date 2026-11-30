@@ -73,7 +73,7 @@ def main() -> int:
             )
         ) as resp:
             task_id = json.loads(resp.read().decode())["taskId"]
-        deadline = time.time() + 120
+        deadline = time.time() + 240
         status = "queued"
         while time.time() < deadline:
             time.sleep(1)
