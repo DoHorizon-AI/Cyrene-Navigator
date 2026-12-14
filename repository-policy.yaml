@@ -10,36 +10,26 @@ repository:
   default_branch: develop
 ownership:
   owns:
-  - DeepSeek harness secondary development and Harness runtime adapter
-  - Built-in Harness component integration for Native Client (Cyrene-Client)
-  - Authoritative local session persistence and event store for Harness
-  - Codex rollout import native host and local Artifact publication adapter
+    - Headless employee runtime and local task state
+    - ACP adapter lifecycle and Exchange plugin synchronization
   does_not_own:
-  - Any user interface (UI) or presentation layer; all UI belongs strictly to Native Client (Cyrene-Client)
-  - Other unrelated service features (training, serving, evaluation, dataset execution, gateway governance)
-  - Platform installation, kernel supervision, or cluster lease authority
-  - External plugin capability implementations
+    - Platform supervision and cluster policies
+    - Enterprise credentials and centralized approval
+    - External adapters, user interfaces and plugin implementations
 build:
   independent: true
-  build_systems:
-  - python
-  - cargo
-  - npm
+  build_systems: [cargo]
 artifacts:
-  package_units:
-  - navigator-python-service
-  - navigator-harness
-  native_binaries:
-  - cyrene-native-host
+  package_units: [navigator-core]
+  native_binaries: [navigator, cyrene-harness-sync]
   packaging:
     release_artifacts: false
 distribution:
   role: COMPONENT_RELEASE
-  profiles:
-  - navigator_core
+  profiles: [navigator_core]
   standalone_user_product: false
 integration:
-  multi_repo_required: true
+  multi_repo_required: false
 authorities:
   ci: github
   release: manual_github_release

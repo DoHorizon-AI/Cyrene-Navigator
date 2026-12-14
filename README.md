@@ -1,62 +1,68 @@
-# Navigator
+# Cyrene Navigator
 
-Navigator is a **built-in Harness component** of the Native Client (`Cyrene-Client`), developed as a secondary development of **DeepSeek harness** (`@deepseek-ai/deepseek-harness`).
+Navigator runs one headless AI employee on Linux. Each employee owns a private home, a task ledger and an on-demand ACP session. One Platform supervisor can manage multiple Navigator processes. Exchange distributes approved Harness plugins separately.
 
-It provides the test and execution Harness runtime, Agent loop coordination, and authoritative local session persistence.
+Navigator 在 Linux 上为每名 AI 员工运行独立进程。空闲时保留本地管理入口，收到任务后才启动 ACP 适配器。Platform 可以管理多个进程，Exchange 负责分发获批的插件。
 
-**Key Clarifications & Boundaries**:
-- **Navigator carries NO UI**: Navigator contains no presentation layer or user interface. All graphical user interfaces, interactive controls, and visual consoles are exclusively owned and rendered by the Native Client (`Cyrene-Client`).
-- **Navigator carries NO unrelated service features**: Navigator is strictly a client-internal Harness component. It does not provide server-side model training (owned by Yield), serving deployment (owned by Reactor), dataset preparation (owned by Catalyst), evaluation (owned by Echo), gateway governance (owned by Exchange), or kernel process supervision (owned by Platform).
+## Build and run
 
-## Architecture & Responsibilities
+Build with Rust 1.97.1 and a C compiler. The executable uses bundled SQLite. Install Bubblewrap at `/usr/bin/bwrap` and supply an ACP adapter separately.
 
-- **Harness Runtime**: Secondary development on top of pinned DeepSeek harness packages (`@deepseek-ai/dsh-*`), managing out-of-tree Cordis plugins, Agent loop execution, and tool execution boundaries.
-- **Authoritative Session Persistence**: Stores canonical session headers and append-only event logs in local SQLite storage, providing deterministic session recovery and replay isolation.
-- **Autonomous Cloud Executor**: In addition to local client execution, Navigator functions as a standalone, headless agent executor service (via HTTP REST and SSE), supporting non-blocking task submission, streaming thought deltas, and dynamic Cordis plugin hot-reloading.
-- **Native Host & IPC**: The Rust `native/` workspace provides native process isolation, NDJSON supervisor primitives, and local tool execution hooks for the Harness.
-- **Integration with Products**: Connects directly to Exchange for LLM inference and Echo for post-session evaluations and feedback; it does not proxy or intermediate other product services.
+```sh
+cargo build --release --locked --bins
+export PATH="$PWD/target/release:$PATH"
+home="$(mktemp -d)"
+cat > "$home/identity.yaml" <<'YAML'
+address: dev@example.com
+name: Developer
+title: Engineer
+department: Product
+role: developer
+use: {backend: codex, line: dev, key: model.api_key}
+superior: {address: lead@example.com, name: Lead}
+principals: [{address: owner@example.com, name: Owner, kind: human}]
+budget: {monthly_usd: 10, unpriced_wake_usd: 0.5}
+channels: [{kind: local, office: /tmp/example-office}]
+internal_domains: [example.com]
+YAML
+cat > "$home/machine.yaml" <<'YAML'
+sandbox: bwrap
+idle_close_minutes: 10
+backends:
+  codex:
+    argv: [codex-acp]
+    key_env: [CODEX_API_KEY]
+YAML
+navigator run --home "$home" &
+employee=$!
+```
 
-## Documentation
+The employee can answer status requests before a model is installed. Use the same shell after the desk socket is ready. Submitting a task uses the configured provider and may incur charges.
 
-- [Cloud Executor & Dynamic Plugins](docs/cloud-executor.md)
-- [Harness Adoption & Architecture](docs/adoption/README.md)
-- [Product & Session API Contract](docs/API.md)
-- [Repository Lifecycle](docs/REPOSITORY-LIFECYCLE.md)
-- [Native Host](native/README.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security Policy](SECURITY.md)
-- [Third-party Notices](THIRD_PARTY_NOTICES.md)
-- [License](LICENSE)
+```sh
+navigator status --home "$home"
+printf '%s\n' 'Summarize the files in your work directory' |
+  navigator submit --home "$home" --sender lead@example.com --id example-1
+navigator result --home "$home" --id example-1
+kill -TERM "$employee"
+wait "$employee"
+```
 
----
-<!-- Chinese Translation / 中文翻译 -->
+## Boundaries and recovery
 
-# Navigator
+- The trusted host adapter verifies sender identity before calling the desk. Only listed contacts can submit. The desk speaks newline-delimited JSON on `run/desk.sock` and accepts the existing `{"cmd":"status","args":{}}` request. It also supports `submit` and `result`. The channel configuration alone does not start mail, chat or Planner polling.
+- Use a dedicated home with mode 0700 per employee. Only `work/` is writable inside the default model sandbox. Configure `adapters_dir` for an optional read-only adapter directory. The model inherits only selected provider variables and a minimal environment. Tool permission requests are cancelled. The explicit `--allow-unsandboxed` switch is for isolated test environments with `sandbox: none`.
+- The Rust queue and ledger live in `state/navigator-*.sqlite3`. They leave older employee databases untouched. Reusing a task ID does not run it again. Check interrupted work before submitting a new ID. A completed turn records the adapter response. The caller is responsible for verifying the actual deliverable.
+- Session reuse requires the same employee configuration. Navigator attempts ACP load or resume when supported. It starts a new session if restoration fails. Monthly thresholds use reported usage and a configured estimate for unpriced requests. Set billing limits with the provider.
+- Run `navigator service-spec --home "$first" --home "$second"` to emit one Platform v1 `StartServiceRequest` per line. The caller submits these to its Platform manager. Names derive from the full employee address. No provider credentials are embedded. Check the employee socket for readiness after process start.
+- `cyrene-harness-sync --help` lists the Exchange v1 options. The host verifies signed responses and the SHA-256 pins in [approved.json](approved.json). Explicit removals affect only matching files tracked in the target receipt. A separate Harness loader executes installed modules.
 
-Navigator 是 Native Client（`Cyrene-Client`）的**内置 Harness 组件**，基于 **DeepSeek harness**（`@deepseek-ai/deepseek-harness`）进行二次开发。
+## Migration and archive
 
-它为 Native Client 提供会话执行与测试适配 Harness 运行时、Agent 执行循环协调以及权威的本地会话持久化支持。
+The [previous source snapshot](https://github.com/DoHorizon-AI/Cyrene-Navigator/tree/ab9bfb8415ca5983f6ac915babcf41c36c24ac01) preserves the former Python service, desktop host, Harness adoption, product contracts, packaging and CI. To inspect it without changing this checkout, use `git worktree add --detach ../navigator-legacy ab9bfb8415ca5983f6ac915babcf41c36c24ac01`.
 
-**核心澄清与职责边界**：
-- **Navigator 本身不带 UI**：Navigator 不包含任何展示层或图形界面。所有的工作台 UI、用户交互界面与可视化面板均完全由 Native Client（`Cyrene-Client`）拥有与渲染。
-- **Navigator 不带其他无关功能**：Navigator 是一个纯粹的客户端内置 Harness 组件，不包含任何与 Harness 无关的服务功能。服务端模型训练（归 Yield 所有）、模型推理部署（归 Reactor 所有）、数据集清洗处理（归 Catalyst 所有）、评测与反馈分析（归 Echo 所有）、API 网关治理（归 Exchange 所有）及平台内核调度（归 Platform 所有）均由各对应专业仓库负责。
+This is a breaking change for the old Python service and desktop consumers. Keep existing installations pinned while migrating. Rust CI produces Linux archives. Workspace's legacy Python bundle channel is separate.
 
-## 架构与核心职责
+旧版完整源码已保留在上面的提交中。原 Python 服务、桌面客户端、历史登录和协作渠道需要单独迁移。运行中的旧实例可继续使用原部署目录，不能用本版直接覆盖。
 
-- **Harness 运行时适配**：基于固定版本的 DeepSeek harness（`@deepseek-ai/dsh-*`）进行二次开发，提供 Cordis 插件组合、Agent 循环驱动及工具调用边界控制。
-- **权威会话持久化**：在本地 SQLite 中权威保存规范会话头（SessionHeader）及只追加原始事件日志（Append-only event envelope），提供可恢复的会话状态保障。
-- **独立云端无头执行器**：除本地客户端运行外，Navigator 支持作为独立无头 Agent 执行守护进程部署（暴露 REST 与 SSE 流式接口），支持非阻塞任务调度、实时思考/回复流式输出以及 Cordis 插件无感知热重载。
-- **原生宿主与 IPC**：Rust `native/` 工作区提供轻量原生进程宿主、NDJSON 监管原语及本地工具沙箱钩子。
-- **与其它服务交互**：仅作为客户端内置组件，按需直连 Exchange 进行模型推理，以及直连 Echo 提交会话评测和反馈。
-
-## 文档索引
-
-- [云端执行器与动态插件](docs/cloud-executor.md)
-- [Harness 接入与架构说明](docs/adoption/README.md)
-- [API 与会话契约](docs/API.md)
-- [仓库生命周期](docs/REPOSITORY-LIFECYCLE.md)
-- [原生宿主说明](native/README.md)
-- [贡献指南](CONTRIBUTING.md)
-- [安全策略](SECURITY.md)
-- [第三方声明](THIRD_PARTY_NOTICES.md)
-- [许可证](LICENSE)
+See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and [SECURITY.md](SECURITY.md) for the trust boundary.
