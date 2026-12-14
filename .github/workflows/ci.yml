@@ -1,259 +1,32 @@
 name: ci
-
 on:
-  push:
-    branches: [develop, main, release, 'feat/**', 'fix/**', 'refactor/**']
   pull_request:
+    branches: [develop, main, release]
+  push:
     branches: [develop, main, release]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  python-quality:
-    name: ci / python-quality
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install locked Python tool
-        run: python -m pip install --disable-pip-version-check uv==0.12.3
-      - name: Install locked Python environment
-        run: uv sync --frozen --group dev
-      - name: Ruff lint
-        run: uv run ruff check src tests scripts/serve-persistence.py scripts/serve-web.py scripts/serve-local.py scripts/export-work-openapi.py
-      - name: Ruff format
-        run: uv run ruff format --check src tests scripts/serve-persistence.py scripts/serve-web.py scripts/serve-local.py scripts/export-work-openapi.py
-      - name: Mypy strict type check
-        run: uv run mypy src/cyrene_navigator scripts/serve-persistence.py scripts/serve-web.py scripts/serve-local.py scripts/export-work-openapi.py
-      - name: Python tests
-        run: uv run pytest -q
-      - name: Product boundary guard
-        run: uv run python scripts/ci/check-platform-boundary.py
-
   native-rust:
     name: ci / native-rust
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.97.1'
           components: rustfmt, clippy
-      - name: Verify Rust toolchain
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --doc
+      - name: Check command entry points
         run: |
-          rustc --version | grep -F '1.97.1'
-          cargo --version
-      - name: Rust format
-        run: |
-          cargo fmt --manifest-path native/Cargo.toml --all -- --check
-          rustfmt --edition 2021 --check harness/tests/fixtures/native-matrix-host.rs
-      - name: Rust clippy
-        run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets --locked -- -D warnings
-      - name: Rust tests
-        run: cargo test --manifest-path native/Cargo.toml --workspace --all-targets --locked
-
-  phase0-integration:
-    name: ci / phase0-integration
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: '1'
-      CI: 'true'
-    steps:
-      - uses: actions/checkout@v4
-      - name: Read the pinned Exchange contract source SHA
-        id: exchange-contract-pin
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          lock = json.loads(Path("harness/contracts/exchange-integration-v1.lock.json").read_text())
-          sha = lock["ownerCommitSha"]
-          if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
-              raise SystemExit("Exchange owner merge SHA must be pinned before CI")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              output.write(f"sha={sha}\n")
-          PY
-      - uses: actions/checkout@v4
-        with:
-          repository: DoHorizon-AI/Cyrene-Exchange
-          ref: ${{ steps.exchange-contract-pin.outputs.sha }}
-          path: .ci/exchange-contract
-          persist-credentials: false
-      - name: Verify exact pinned Exchange checkout
-        env:
-          EXCHANGE_CONTRACT_SHA: ${{ steps.exchange-contract-pin.outputs.sha }}
-        run: |
-          python - <<'PY'
-          import os
-          import subprocess
-
-          root = ".ci/exchange-contract"
-          actual = subprocess.check_output(
-              ["git", "-C", root, "rev-parse", "HEAD"], text=True
-          ).strip()
-          if actual != os.environ["EXCHANGE_CONTRACT_SHA"]:
-              raise SystemExit(f"Exchange source checkout mismatch: {actual}")
-          PY
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install locked Python tool
-        run: python -m pip install --disable-pip-version-check uv==0.12.3
-      - name: Install locked Python environment
-        run: uv sync --frozen --group dev
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.13.0'
-      - uses: pnpm/action-setup@v4
-        with:
-          version: '11.7.0'
-      - name: Verify Node and pnpm pins
-        run: |
-          test "$(node --version)" = 'v24.13.0'
-          test "$(pnpm --version)" = '11.7.0'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.97.1'
-      - name: Prepare and build exact DeepSeek Harness
-        run: node scripts/prepare-harness.mjs --root "$RUNNER_TEMP/deepseek-harness" --install --build --link
-      - name: Build Navigator Harness adapters with strict TypeScript
-        run: |
-          node "$RUNNER_TEMP/deepseek-harness/node_modules/typescript/bin/tsc" -p harness/tsconfig.json
-          node "$RUNNER_TEMP/deepseek-harness/node_modules/typescript/bin/tsc" -p harness/tsconfig.client.json
-          node scripts/windows/build-harness-client.mjs
-          node --check harness/dist/client.js
-      - name: Verify browser delivery feedback
-        run: node --test harness/tests/delivery-feedback.test.mjs
-      - name: Build Navigator native host
-        run: cargo build --manifest-path native/Cargo.toml --package cyrene-native-host --locked
-      - name: Export integration process paths
-        run: |
-          echo "CYRENE_DSH_ROOT=$RUNNER_TEMP/deepseek-harness" >> "$GITHUB_ENV"
-          echo "CYRENE_TEST_PYTHON=$GITHUB_WORKSPACE/.venv/bin/python" >> "$GITHUB_ENV"
-          echo "CYRENE_NATIVE_HOST=$GITHUB_WORKSPACE/native/target/debug/cyrene-native-host" >> "$GITHUB_ENV"
-          test -d "$RUNNER_TEMP/deepseek-harness"
-          test -x "$GITHUB_WORKSPACE/native/target/debug/cyrene-native-host"
-      - name: Run real persistence, Rust IPC, Codex import and Web Profile integration
-        env:
-          CYRENE_EXCHANGE_CONTRACT_SOURCE: ${{ github.workspace }}/.ci/exchange-contract
-        run: |
-          node --test --test-timeout=60000 \
-            harness/tests/persistence.integration.test.mjs \
-            harness/tests/persistence.actor-token.test.mjs \
-            harness/tests/work-private-claims.integration.test.mjs \
-            harness/tests/import-codex.integration.test.mjs \
-            harness/tests/input-receipts.integration.test.mjs \
-            harness/tests/compaction.test.mjs \
-            harness/tests/session-titles.test.mjs \
-            harness/tests/profile.integration.test.mjs \
-            harness/tests/native.integration.test.mjs \
-            harness/tests/executor.integration.test.mjs \
-            harness/tests/execution-priority.test.mjs \
-            harness/tests/responsibility-authority.test.mjs \
-            harness/tests/responsibility-tools.test.mjs \
-            harness/tests/exchange-authorization.test.mjs \
-            harness/tests/connector-authorization.test.mjs \
-            harness/tests/connector-provider-outcomes.test.mjs \
-            harness/tests/teams-bridge.integration.test.mjs \
-            harness/tests/connector-exchange-contract.test.mjs \
-            harness/tests/codebuddy-adapter.test.mjs \
-            harness/tests/codebuddy-acp-config.test.mjs \
-            harness/tests/codebuddy-acp-execution.integration.test.mjs \
-            harness/tests/antigravity-acp-execution.integration.test.mjs \
-            harness/tests/antigravity-adapter.test.mjs \
-            harness/tests/subagents.test.mjs \
-            harness/tests/subagent-wire.test.mjs \
-            harness/tests/antigravity-boundary.test.mjs \
-            harness/tests/antigravity-profile.test.mjs \
-            harness/tests/tool-providers.test.mjs \
-            harness/tests/exchange-integration.test.mjs \
-            harness/tests/exchange-integration-contract.tck.test.mjs \
-            harness/tests/work-tools.test.mjs \
-            harness/tests/workflows.integration.test.mjs \
-            harness/tests/workflows-v2.test.mjs \
-            harness/tests/workflows-v3.test.mjs \
-            harness/tests/product-observation.test.mjs \
-            harness/tests/host-observation.test.mjs \
-            harness/tests/source-config.test.mjs \
-            harness/tests/office-observation.test.mjs \
-            harness/tests/cloud-connections.integration.test.mjs \
-            harness/tests/round1.integration.test.mjs
-
-  publish-artifact:
-    name: ci / immutable-artifact
-    if: github.event_name != 'pull_request'
-    needs: [python-quality, native-rust, phase0-integration]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install locked packaging tool
-        run: python -m pip install --disable-pip-version-check uv==0.12.3
-      - name: Build immutable release bundle
-        env:
-          ARTIFACT_NAME: cyrene-navigator-${{ github.sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          git archive --format=tar.gz --prefix="Cyrene-Navigator-${GITHUB_SHA}/" "${GITHUB_SHA}" \
-            > "dist/cyrene-navigator-${GITHUB_SHA}.source.tar.gz"
-          uv build --wheel --out-dir dist .
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          dist = Path("dist")
-          payload = []
-          for path in sorted(dist.iterdir()):
-              if path.name == "artifact-manifest.json":
-                  continue
-              payload.append(
-                  {
-                      "file": path.name,
-                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                      "kind": "release-payload",
-                  }
-              )
-          if not payload:
-              raise SystemExit("artifact payload is empty")
-          manifest = {
-              "schema_version": 1,
-              "repository": os.environ["GITHUB_REPOSITORY"],
-              "commit_sha": os.environ["GITHUB_SHA"],
-              "workflow_run_id": int(os.environ["GITHUB_RUN_ID"]),
-              "artifact_name": os.environ["ARTIFACT_NAME"],
-              "payload": payload,
-          }
-          (dist / "artifact-manifest.json").write_text(
-              json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-          )
-          PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cyrene-navigator-${{ github.sha }}
-          path: dist
-          if-no-files-found: error
-          retention-days: 30
+          cargo run --locked --bin navigator -- --help
+          cargo run --locked --bin cyrene-harness-sync -- --help

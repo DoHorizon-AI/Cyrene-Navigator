@@ -1,0 +1,37 @@
+[package]
+name = "cyrene-navigator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Headless employee runtime for ACP and Cyrene Exchange"
+publish = false
+
+[[bin]]
+name = "navigator"
+path = "src/main.rs"
+
+[[bin]]
+name = "cyrene-harness-sync"
+path = "src/sync.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking","rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["net","time","signal","rt","macros","io-util","sync"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

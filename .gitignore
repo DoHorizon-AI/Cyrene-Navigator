@@ -12,32 +12,19 @@
 credentials/
 secrets/
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-*.egg-info/
-
-# Rust, JVM, frontend, and mobile output
+# Cargo, employee homes and local runtime files
 target/
-**/target/
-.gradle/
-**/.gradle/
-**/build/
-node_modules/
-dist/
-out/
-.pnpm-store/
-coverage/
-*.tsbuildinfo
-*.class
-*.jar
-!**/gradle-wrapper.jar
-
+identity.yaml
+machine.yaml
+*.sqlite3*
+*.sock
+*.key
+*.pem
+.envrc
+safe/
+state/
+work/
+run/
 # Runtime output and model artifacts
 logs/
 runs/
