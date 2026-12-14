@@ -1079,7 +1079,8 @@ fn validate_caps(raw: &Value, errors: &mut Vec<String>) {
     for (key, low, high) in [
         ("sends_per_wake", 1i64, 1000i64),
         ("sends_per_hour", 1, 10_000),
-        ("thread_turns", 1, 1000),
+        // Existing employee profiles use zero to disable the per-thread cap.
+        ("thread_turns", 0, 1000),
         ("nudges_per_day", 0, 1000),
         ("failed_wakes", 1, 100),
         ("teams_posts_per_day", 1, 1000),
@@ -1643,6 +1644,24 @@ channels:
 internal_domains:
   - example.com
 "#
+    }
+
+    #[test]
+    fn thread_turns_accepts_the_legacy_disabled_value_only_for_that_limit() {
+        let home = TempHome::new();
+        for (setting, valid) in [
+            ("thread_turns: 0", true),
+            ("thread_turns: 12", true),
+            ("thread_turns: 1000", true),
+            ("thread_turns: -1", false),
+            ("thread_turns: 1001", false),
+            ("thread_turns: 0.5", false),
+            ("sends_per_wake: 0", false),
+        ] {
+            let yaml = format!("{}\ncaps:\n  {setting}\n", base_identity_yaml());
+            home.write("identity.yaml", &yaml);
+            assert_eq!(Identity::load(&home.path).is_ok(), valid, "{setting}");
+        }
     }
 
     #[test]
